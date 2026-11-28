@@ -97,6 +97,7 @@ pub struct RuntimeParams {
     pub device_id: Arc<str>,
     pub password: Arc<str>,
     pub workers: usize,
+    pub peer_check: bool,
 }
 
 pub struct GroupContext {
@@ -659,6 +660,7 @@ async fn worker_loop(
             desired_count: context.params.workers,
             repair: context.repair.clone(),
             turn_endpoint_cursor,
+            peer_check: context.params.peer_check,
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready_credential_tx = context.ready_credential_tx.clone();
@@ -844,6 +846,11 @@ async fn worker_loop(
                     crate::log_error!(
                         "[ВОРКЕР #{id}] Ошибка авторизации, изолированный повтор через {:?}: {message}",
                         delay
+                    );
+                } else if lower == "peer_liveness_timeout" {
+                    delay = Duration::from_secs(2 + rand::random::<u64>() % 4);
+                    crate::log_error!(
+                        "[ВОРКЕР #{id}] Сервер не ответил на проверки READY, пересоздаём TURN через {delay:?}"
                     );
                 } else if lower.contains("wrap_auth_timeout") {
                     if let Some(count) = WRAP_TIMEOUT_RECOVERY_LOG.observe(recovery_now_ms()) {

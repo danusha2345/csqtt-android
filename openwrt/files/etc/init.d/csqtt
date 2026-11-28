@@ -19,6 +19,7 @@ append_option() {
 start_service() {
 	local enabled mode peer password vk_hashes device_id workers obfs
 	local turn_transport turn_host turn_port tun_device socks5_listen
+	local route_lan firewall_mode
 
 	config_load csqtt
 	config_get_bool enabled main enabled 0
@@ -35,6 +36,8 @@ start_service() {
 	config_get turn_port main turn_port
 	config_get tun_device main tun_device csqtt0
 	config_get socks5_listen main socks5_listen 127.0.0.1:1080
+	config_get_bool route_lan main route_lan 0
+	config_get firewall_mode main firewall dynamic
 
 	[ -x "$BIN" ] || { logger -t csqtt "missing $BIN"; return 1; }
 	[ -n "$peer" ] || { logger -t csqtt "uci csqtt.main.peer is required"; return 1; }
@@ -67,6 +70,14 @@ start_service() {
 	if [ "$mode" = tun ]; then
 		append_option tun-device "$tun_device"
 		append_option tun-config-hook "$TUN_HOOK"
+		procd_append_param command --tun-peer-check
+		if [ "$route_lan" = 1 ] && [ "$firewall_mode" = dynamic ] && command -v fw4 >/dev/null 2>&1; then
+			if command -v flock >/dev/null 2>&1; then
+				procd_append_param command --tun-config-check
+			else
+				logger -t csqtt "flock unavailable; automatic firewall4 recovery disabled"
+			fi
+		fi
 	else
 		append_option socks5 "$socks5_listen"
 	fi

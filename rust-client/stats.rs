@@ -22,6 +22,7 @@ impl Stats {
     pub async fn run(self: Arc<Self>, events: Events, cancel: CancellationToken) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
         interval.tick().await;
+        let (mut previous_up, mut previous_down) = (0_i64, 0_i64);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -31,7 +32,12 @@ impl Stats {
                         let up = self.total_bytes_up.load(Ordering::Relaxed);
                         let down = self.total_bytes_down.load(Ordering::Relaxed);
                         let total_mb = (up + down) as f64 / (1024.0 * 1024.0);
-                        crate::log_error!("[СТАТИСТИКА] Активных: {active} | Трафик: {total_mb:.2} МБ");
+                        let tx = up.saturating_sub(previous_up);
+                        let rx = down.saturating_sub(previous_down);
+                        (previous_up, previous_down) = (up, down);
+                        crate::log_error!(
+                            "[СТАТИСТИКА] Активных: {active} | Трафик: {total_mb:.2} МБ | TX +{tx} Б | RX +{rx} Б"
+                        );
                         events.stats(active, up, down);
                     });
                 }

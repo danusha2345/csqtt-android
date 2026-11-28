@@ -119,6 +119,10 @@ struct Arguments {
     tun_device: String,
     #[arg(long, default_value = "")]
     tun_config_hook: String,
+    #[arg(long)]
+    tun_config_check: bool,
+    #[arg(long)]
+    tun_peer_check: bool,
     #[arg(long, default_value = "")]
     socks5: String,
     #[arg(long, default_value_t = false)]
@@ -282,6 +286,12 @@ async fn run(arguments: Arguments) -> Result<()> {
     if !arguments.tun_config_hook.is_empty() && arguments.tun_device.is_empty() {
         bail!("--tun-config-hook requires --tun-device");
     }
+    if arguments.tun_config_check && arguments.tun_config_hook.is_empty() {
+        bail!("--tun-config-check requires --tun-config-hook");
+    }
+    if arguments.tun_peer_check && arguments.tun_device.is_empty() {
+        bail!("--tun-peer-check requires --tun-device");
+    }
     let tun_source = if !arguments.tun_device.is_empty() {
         Some(tun::Source::Device(arguments.tun_device.clone()))
     } else if !arguments.tun_uds.is_empty() {
@@ -334,6 +344,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         device_id: Arc::from(arguments.device_id.as_str()),
         password: Arc::from(arguments.password.as_str()),
         workers,
+        peer_check: arguments.tun_peer_check,
     });
     print_configuration(
         &arguments,
@@ -351,9 +362,39 @@ async fn run(arguments: Arguments) -> Result<()> {
     let config_cancel = cancel.clone();
     let tun_device = arguments.tun_device.clone();
     let tun_config_hook = arguments.tun_config_hook.clone();
+    let tun_config_check = arguments.tun_config_check;
     let config_task = tokio::spawn(async move {
         let mut last_config = None;
-        while let Some(config) = config_rx.recv().await {
+        let mut tun_configured = false;
+        let mut check_failed = false;
+        let check_period = Duration::from_secs(10);
+        let mut checks = tokio::time::interval(check_period);
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let config = tokio::select! {
+                biased;
+                _ = config_cancel.cancelled() => break,
+                config = config_rx.recv() => {
+                    let Some(config) = config else { break };
+                    config
+                }
+                _ = checks.tick(), if tun_config_check && tun_configured => {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        run_tun_config_hook(&tun_config_hook, "check", &tun_device, "", ""),
+                    )
+                    .await
+                    .context("тайм-аут проверки")
+                    .and_then(|result| result);
+                    if let Err(error) = &result
+                        && !check_failed
+                    {
+                        crate::log_error!("[TUN] Проверка firewall: {error:#}");
+                    }
+                    check_failed = result.is_err();
+                    continue;
+                }
+            };
             if last_config.as_deref() == Some(config.as_str()) {
                 continue;
             }
@@ -365,11 +406,14 @@ async fn run(arguments: Arguments) -> Result<()> {
                 crate::log_error!("[КЛИЕНТ] Tunnel IP: {ip}/32 | DNS: {dns}");
                 if !tun_config_hook.is_empty()
                     && let Err(error) =
-                        run_tun_config_hook(&tun_config_hook, &tun_device, ip, dns).await
+                        run_tun_config_hook(&tun_config_hook, "up", &tun_device, ip, dns).await
                 {
                     crate::log_error!("[ОШИБКА] TUN config hook: {error:#}");
                     config_cancel.cancel();
+                    break;
                 }
+                tun_configured = true;
+                checks.reset();
             }
             config_events.config(&config);
             last_config = Some(config);
@@ -560,12 +604,19 @@ fn normalize_cli_argument(argument: String) -> String {
     argument
 }
 
-async fn run_tun_config_hook(path: &str, device: &str, ip: &str, dns: &str) -> Result<()> {
+async fn run_tun_config_hook(
+    path: &str,
+    action: &str,
+    device: &str,
+    ip: &str,
+    dns: &str,
+) -> Result<()> {
     if !path.starts_with('/') {
         bail!("путь --tun-config-hook должен быть абсолютным");
     }
     let status = tokio::process::Command::new(path)
-        .arg("up")
+        .arg(action)
+        .kill_on_drop(true)
         .env("CSQTT_TUN_DEVICE", device)
         .env("CSQTT_TUN_IP", ip)
         .env("CSQTT_TUN_DNS", dns)

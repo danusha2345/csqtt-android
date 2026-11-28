@@ -120,7 +120,7 @@ SOCKS5. Поддерживаются:
 - `aarch64` (`aarch64_generic`);
 - `armv7` hard-float с NEON (`arm_cortex-a7_neon-vfpv4`).
 
-Скачать готовые файлы: [CSQTT OpenWrt 0.1.0 Beta](https://github.com/danusha2345/csqtt-android/releases/tag/openwrt-v0.1.0-beta.1).
+Скачать готовые файлы: [CSQTT OpenWrt 2.1.17-3](https://github.com/danusha2345/csqtt-android/releases/tag/openwrt-v2.1.17-r3).
 
 Полная русская инструкция по выбору архитектуры, установке, UCI-настройке,
 проверке и остановке: [openwrt/README.md](openwrt/README.md).

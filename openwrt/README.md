@@ -9,9 +9,9 @@ OpenWrt 25.12 и новее используют `apk`, OpenWrt 24.10 и ста�
 Каталог содержит feed-рецепт `Makefile`, поэтому окончательный пакет следует
 создавать SDK именно той версии OpenWrt, которая установлена на роутере.
 
-Текущая ревизия пакетов: **2.1.17-2**, тег `openwrt-v2.1.17-r2`.
+Текущая ревизия пакетов: **2.1.17-3**, тег `openwrt-v2.1.17-r3`.
 В ней добавлены режимы маршрутизации по списку сетей и вариант с зоной `wan`; версия Rust-клиента — 2.1.17.
-Готовые файлы: [OpenWrt 2.1.17-2](https://github.com/danusha2345/csqtt-android/releases/tag/openwrt-v2.1.17-r2).
+Готовые файлы: [OpenWrt 2.1.17-3](https://github.com/danusha2345/csqtt-android/releases/tag/openwrt-v2.1.17-r3).
 
 ## Сборка пакетов
 
@@ -67,7 +67,7 @@ uname -m
 ```sh
 apk add kmod-tun ip-full
 mkdir -p /tmp/csqtt-install
-tar -xzf /tmp/csqtt-openwrt_2.1.17-2_aarch64_generic.tar.gz \
+tar -xzf /tmp/csqtt-openwrt_2.1.17-3_aarch64_generic.tar.gz \
   -C /tmp/csqtt-install
 sh /tmp/csqtt-install/install.sh
 ```
@@ -77,7 +77,7 @@ sh /tmp/csqtt-install/install.sh
 ```sh
 opkg update
 opkg install kmod-tun ip-full
-opkg install /tmp/csqtt-client_2.1.17-2_aarch64_generic.ipk
+opkg install /tmp/csqtt-client_2.1.17-3_aarch64_generic.ipk
 ```
 
 ### Выбор firewall
@@ -98,8 +98,8 @@ opkg install /tmp/csqtt-client_2.1.17-2_aarch64_generic.ipk
 
 #### Вариант без динамических правил: зона `wan`
 
-Правила, которые добавляет hook, пропадают после перезапуска firewall. Чтобы
-этого избежать, добавьте `csqtt0` в зону `wan` и включите `firewall='zone'`.
+Чтобы правила оставались частью конфигурации firewall, добавьте `csqtt0`
+в зону `wan` и включите `firewall='zone'`.
 Тогда hook настраивает только маршруты, а forward и masquerade делает сам
 firewall. Заодно зона `wan` режет MSS под MTU туннеля и закрывает вход из него.
 
@@ -122,8 +122,12 @@ uci commit
 
 Правила относятся только к IPv4, как и текущий TUN. Повторный `up` удаляет
 собственные старые правила, а ошибка настройки откатывает policy route и
-частично добавленные правила. Перезапуск firewall удаляет динамические правила
-CSQTT: после него выполните `/etc/init.d/csqtt restart`.
+частично добавленные правила. При `firewall='dynamic'` на firewall4 служба
+проверяет правила раз в 10 секунд и восстанавливает их после перезагрузки
+firewall без переподключения туннеля. В `logread` появляется сообщение
+`restored firewall4 rules`. Для автопроверки нужна команда `flock`.
+На firewall3 или при отсутствии `flock` после перезапуска firewall
+перезапустите CSQTT вручную.
 
 ## Настройка
 
@@ -175,6 +179,13 @@ uci commit csqtt
 MASQUERADE, а при остановке удаляет только созданные им правила. DNS из
 `TUNCONF` пока лишь выводится в `logread`: DHCP/DNS-конфигурация LAN намеренно
 не переписывается автоматически.
+
+В режиме TUN клиент проверяет каждый поток служебным запросом `READY`
+примерно раз в 20 секунд. Если сервер ранее отвечал `READY_OK` и пропустил три
+проверки подряд, клиент пересоздаёт TURN-сессию этого потока. Проверка идёт
+даже без трафика из LAN. Для серверов, которые не поддерживают `READY_OK`,
+автоматическое восстановление по этому сигналу не включается. В статистике
+`TX` и `RX` показывают прирост байтов за интервал.
 
 ## Проверка на роутере
 

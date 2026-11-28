@@ -26,7 +26,7 @@ class OpenWrtFirewallTests(unittest.TestCase):
         # к каталогам runner с правами 0700 и владельцем вне uid_map.
         cls.namespace_flags = ['-n'] if os.geteuid() == 0 else ['-Urn']
         cls.commands = {name: shutil.which(name) for name in
-                        ('unshare', 'sh', 'ip', 'nft', 'iptables', 'awk', 'busybox')}
+                        ('unshare', 'sh', 'ip', 'nft', 'iptables', 'awk', 'busybox', 'flock', 'cat')}
         missing = [name for name, path in cls.commands.items() if not path]
         if missing:
             reason = 'Нет инструментов: ' + ', '.join(missing)
@@ -50,7 +50,7 @@ class OpenWrtFirewallTests(unittest.TestCase):
         self.directory = Path(self.temp.name)
         self.bin = self.directory / 'bin'
         self.bin.mkdir()
-        for name in ('sh', 'ip', 'awk', 'busybox'):
+        for name in ('sh', 'ip', 'awk', 'busybox', 'flock', 'cat'):
             (self.bin / name).symlink_to(self.commands[name])
         self.script('uci', '''case "$3" in
 csqtt.main.tun_device) echo csqtt0 ;;
@@ -69,6 +69,7 @@ esac
         self.script('logger', 'printf "%s\\n" "$*" >> "$TEST_LOG"\n')
         self.env = {**os.environ, 'PATH': str(self.bin),
                     'CSQTT_TUN_IP': '10.66.66.2', 'CSQTT_TUN_DNS': '1.1.1.1',
+                    'CSQTT_TUN_LOCK': str(self.directory / 'tun.lock'),
                     'XTABLES_LOCKFILE': str(self.directory / 'xtables.lock'),
                     'TEST_LOG': str(self.directory / 'log')}
 
@@ -141,6 +142,32 @@ hook down
 assert_routes 0
 ''')
         self.assertIn('firewall backend: nftables', log)
+
+    def test_nft_check_restores_rules_without_touching_routes(self):
+        self.backend()
+        log = self.run_namespace('''hook check
+assert_nft_rules 0
+hook up
+nft flush chain inet fw4 srcnat
+if FAIL_NFT=1 hook check; then exit 1; fi
+assert_nft_rules 2
+hook check
+assert_nft_rules 3
+nft delete table inet fw4
+nft add table inet fw4
+nft 'add chain inet fw4 forward { type filter hook forward priority 0; policy drop; }'
+nft 'add chain inet fw4 srcnat { type nat hook postrouting priority 100; }'
+nft 'add rule inet fw4 forward counter comment "unrelated"'
+hook check
+hook check
+assert_nft_rules 3
+assert_routes 1
+hook down
+hook check
+assert_nft_rules 0
+assert_routes 0
+''')
+        self.assertEqual(log.count('restored firewall4 rules'), 2)
 
     def test_iptables_repeated_up_down(self):
         self.backend(nft=False, iptables=True, fw4=False)

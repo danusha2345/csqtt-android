@@ -34,12 +34,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_RESPONSE_TIMEOUT_MS: [u64; 3] = [750, 1_500, 3_000];
+const PEER_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_CHECK_MAX_MISSES: u8 = 3;
 const DEALLOCATE_TIMEOUT: Duration = Duration::from_millis(700);
 const CONNECT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -98,6 +101,7 @@ pub struct SessionConfig {
     pub get_config: bool,
     pub desired_count: usize,
     pub repair: Arc<RepairState>,
+    pub peer_check: bool,
 }
 
 pub struct SessionRuntime {
@@ -187,6 +191,7 @@ struct ReaderRuntime {
     events: Events,
     repair: Arc<RepairState>,
     shutdown: Arc<ShutdownCoordinator>,
+    peer_pong: Option<Arc<Notify>>,
 }
 
 pub struct ShutdownCoordinator {
@@ -803,6 +808,7 @@ async fn run_allocated_session(
     runtime.events.ready(config.id);
     config.repair.mark_ready(config.id);
     let _active = ActiveConnection::new(runtime.stats.clone(), runtime.events.clone());
+    let peer_pong = Arc::new(Notify::new());
     let mut writer = tokio::spawn(writer_loop(
         writer_transport,
         WriterRuntime {
@@ -822,6 +828,7 @@ async fn run_allocated_session(
             events: runtime.events.clone(),
             repair: config.repair.clone(),
             shutdown: runtime.shutdown.clone(),
+            peer_pong: config.peer_check.then(|| peer_pong.clone()),
         },
         session_cancel.clone(),
     ));
@@ -837,6 +844,9 @@ async fn run_allocated_session(
         }
         _ = config.repair.changed(config.id, repair_generation) => {
             (Err(anyhow!("TARGET_REPAIR")), 0)
+        }
+        result = monitor_peer(config.id, &writer_command_tx, &peer_pong), if config.peer_check => {
+            (result, 0)
         }
         result = &mut writer => {
             (result.map_err(anyhow::Error::from).and_then(|value| value), 1)
@@ -1057,6 +1067,44 @@ async fn send_writer_bytes(sender: &mpsc::Sender<WriterCommand>, data: &[u8]) ->
     result.await.context("writer command response closed")?
 }
 
+async fn monitor_peer(
+    id: usize,
+    writer: &mpsc::Sender<WriterCommand>,
+    pong: &Notify,
+) -> Result<()> {
+    // Разносим проверки разных воркеров и не полагаемся на пользовательский трафик.
+    let stagger = Duration::from_millis((id as u64 * 1373) % 20_000);
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + PEER_CHECK_INTERVAL + stagger,
+        PEER_CHECK_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut misses = None;
+    loop {
+        interval.tick().await;
+        let response = tokio::time::timeout(PEER_CHECK_TIMEOUT, async {
+            send_writer_bytes(writer, b"READY").await?;
+            pong.notified().await;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        if peer_check_expired(&mut misses, matches!(response, Ok(Ok(())))) {
+            bail!("PEER_LIVENESS_TIMEOUT");
+        }
+    }
+}
+
+fn peer_check_expired(misses: &mut Option<u8>, answered: bool) -> bool {
+    if answered {
+        *misses = Some(0);
+    } else if let Some(count) = misses {
+        // Сторонний сервер может не отвечать на READY: ждём первый READY_OK.
+        *count += 1;
+        return *count >= PEER_CHECK_MAX_MISSES;
+    }
+    false
+}
+
 fn next_writer_packet(
     latency: &PacketReceiver,
     priority: &PacketReceiver,
@@ -1092,6 +1140,7 @@ async fn reader_loop(
         events,
         repair,
         shutdown,
+        peer_pong,
     } = runtime;
     loop {
         let packet = tokio::select! {
@@ -1099,6 +1148,12 @@ async fn reader_loop(
             _ = cancel.cancelled() => return Ok(()),
             result = transport.recv() => result?,
         };
+        if packet.as_slice() == b"READY_OK" {
+            if let Some(pong) = &peer_pong {
+                pong.notify_one();
+            }
+            continue;
+        }
         if is_panel_restart_notice(packet.as_slice()) {
             events.panel_restart();
             continue;
@@ -1203,11 +1258,45 @@ mod tests {
             get_config: false,
             desired_count: 18,
             repair: RepairState::new(18),
+            peer_check: false,
         };
         assert_eq!(
             select_turn_address(&addresses, &config).unwrap(),
             "turn:relay.example:3478?transport=tcp"
         );
+    }
+
+    #[test]
+    fn peer_check_requires_an_ack_and_consecutive_misses() {
+        let mut misses = None;
+        for _ in 0..5 {
+            assert!(!peer_check_expired(&mut misses, false));
+        }
+        assert!(!peer_check_expired(&mut misses, true));
+        assert!(!peer_check_expired(&mut misses, false));
+        assert!(!peer_check_expired(&mut misses, false));
+        assert!(!peer_check_expired(&mut misses, true));
+        assert!(!peer_check_expired(&mut misses, false));
+        assert!(!peer_check_expired(&mut misses, false));
+        assert!(peer_check_expired(&mut misses, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_monitor_exits_when_an_established_peer_stops_replying() {
+        let (writer, mut commands) = mpsc::channel(1);
+        let pong = Notify::new();
+        let simulate_turn = async {
+            for probe in 0..=PEER_CHECK_MAX_MISSES {
+                let WriterCommand::SendBytes { data, completion } = commands.recv().await.unwrap();
+                assert_eq!(data.as_ref(), b"READY");
+                completion.send(Ok(())).unwrap();
+                if probe == 0 {
+                    pong.notify_one();
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(monitor_peer(0, &writer, &pong), simulate_turn);
+        assert_eq!(result.unwrap_err().to_string(), "PEER_LIVENESS_TIMEOUT");
     }
 
     #[tokio::test]
