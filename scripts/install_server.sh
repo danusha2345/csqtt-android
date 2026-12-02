@@ -19,8 +19,9 @@ deploy="$script_dir/../app/src/main/assets/deploy.sh"
 export CSQTT_WEB_USER="${CSQTT_WEB_USER:-admin}"
 export CSQTT_MAIN_PASSWORD CSQTT_WEB_PASS
 umask 077
-staging=$(mktemp -d /var/tmp/csqtt-manual.XXXXXXXX)
-trap 'rm -f "$staging/web.env" "$staging/overrides.json"; rmdir "$staging"' EXIT
+staging=$(mktemp -d /tmp/csqtt-deploy.XXXXXXXX)
+export CSQTT_UPLOAD_DIR="$staging"
+trap 'rm -rf -- "$staging"' EXIT
 python3 - "$staging" <<'PY'
 import json, os, pathlib, sys
 directory = pathlib.Path(sys.argv[1])
@@ -43,7 +44,5 @@ PY
 source <(sed '$d' "$deploy")
 configure_tunnel_subnet
 bash "$deploy" prepare
-install -m 0755 "$binary" /tmp/.csqtt-upload-server
-install -m 0600 "$staging/web.env" /tmp/.csqtt-upload-web.env
-install -m 0600 "$staging/overrides.json" /tmp/.csqtt-upload-overrides.json
+install -m 0755 "$binary" "$staging/server"
 bash "$deploy" install

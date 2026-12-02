@@ -643,6 +643,14 @@ class SettingsStore(context: Context) {
         }
     }
 
+    suspend fun importCsqttLink(link: String) {
+        dataStore.edit { prefs ->
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            prefs.putSecret(CSQTT_LINK_ENCRYPTED, CSQTT_LINK, link, profile)
+            prefs[getProfileKey(CSQTT_LINK_MODE, profile)] = true
+        }
+    }
+
     suspend fun saveCsqttLinkMode(enabled: Boolean) {
         dataStore.edit { prefs ->
             val profile = prefs[ACTIVE_PROFILE] ?: 0

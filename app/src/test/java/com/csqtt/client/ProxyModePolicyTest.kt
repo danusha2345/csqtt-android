@@ -18,7 +18,7 @@ class ProxyModePolicyTest {
     @Test
     fun nativeRuntimeUsesExactlyOneLocalIoMode() {
         assertEquals(
-            listOf("-socks5", "127.0.0.1:1080"),
+            listOf("-socks5", "127.0.0.1:1080", "--socks5-auth"),
             proxyRuntimeArgs(CsqttConstants.Proxy.MODE_SOCKS5, 1080),
         )
         assertEquals(

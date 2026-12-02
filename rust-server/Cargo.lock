@@ -454,6 +454,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "hyper-util",
  "libc",
  "rand",
  "rcgen",

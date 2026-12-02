@@ -75,6 +75,8 @@ const HOT_TABLE_RESERVE: usize = 128;
 const MEMORY_COMPACT_INTERVAL_MS: u64 = 5_000;
 const SESSION_MAINTENANCE_INTERVAL_MS: u64 = 1_000;
 const SETUP_BUDGET_PER_TICK: usize = 1024;
+const MAX_DEVICES_PER_CREDENTIAL: usize = 8;
+const MAX_SESSIONS_PER_CREDENTIAL: usize = 2 * MAX_STREAM_WORKERS + 4;
 pub(crate) static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ROUTE_REGISTRATION_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CACHED_MONOTONIC_MS: AtomicU64 = AtomicU64::new(0);
@@ -2264,13 +2266,13 @@ impl ProtocolEngine {
     ) {
         if self.sessions.len() >= MAX_ACTIVE_SESSIONS
             || wire.len() > PACKET_CAPACITY
-            || self.setup_budget == 0
+            || self.setup_budget < self.credentials.entries.len().max(1)
         {
             return;
         }
-        self.setup_budget -= 1;
         let mut found = None;
         for credential in &self.credentials.entries {
+            self.setup_budget -= 1;
             if !self.setup_scratch.copy_from(wire) {
                 return;
             }
@@ -2310,6 +2312,15 @@ impl ProtocolEngine {
             }
             return;
         };
+        if self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.password == password)
+            .count()
+            >= MAX_SESSIONS_PER_CREDENTIAL
+        {
+            return;
+        }
         let slot = self.create_legacy_session(
             peer,
             local_ip,
@@ -2527,7 +2538,12 @@ impl ProtocolEngine {
             let _ = self.control_tx.try_send(event);
             return;
         }
-        if session.tunnel_ip.is_some() && session.registration_id.is_some() {
+        if let Some(ip) = session.tunnel_ip
+            && session.registration_id.is_some()
+        {
+            if !valid_tunnel_source(plain, ip) {
+                return;
+            }
             let write_started = self
                 .crypto_profiler
                 .all
@@ -3055,6 +3071,10 @@ impl DataplaneLogic for ProtocolEngine {
                 payload,
             } => {
                 if let Some(slot) = self.by_id.get(&session_id).copied()
+                    && self.sessions[slot].registration_id.is_some()
+                    && self.sessions[slot]
+                        .tunnel_ip
+                        .is_some_and(|ip| valid_tunnel_source(&payload, ip))
                     && sink.write_tun_priority(
                         &payload,
                         crate::striped_scheduler::packet_class(&payload),
@@ -3320,6 +3340,18 @@ fn duration_ticks(elapsed: Duration, clock_rate: u32) -> u32 {
         .wrapping_mul(rate)
         .wrapping_add(u64::from(elapsed.subsec_nanos()).wrapping_mul(rate) / 1_000_000_000)
         as u32
+}
+
+fn valid_tunnel_source(packet: &[u8], assigned_ip: [u8; 4]) -> bool {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return false;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    header_len >= 20
+        && total_len >= header_len
+        && total_len == packet.len()
+        && packet[12..16] == assigned_ip
 }
 
 fn rtp_header_len(wire: &[u8]) -> Result<usize> {
@@ -4060,6 +4092,16 @@ fn getconf_credential_access(
         !device.bound_password.is_empty() && device.bound_password != password
     }) {
         return Err("DENIED:device_mismatch");
+    }
+    if !bound_device.is_some_and(|device| device.bound_password == password)
+        && db
+            .devices
+            .values()
+            .filter(|device| device.bound_password == password)
+            .count()
+            >= MAX_DEVICES_PER_CREDENTIAL
+    {
+        return Err("DENIED:device_limit");
     }
     if !db.main_password.is_empty() && password == db.main_password {
         return Ok(CredentialAccess::Main);
@@ -4971,6 +5013,45 @@ pub async fn password_janitor(app: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_source_checks_assigned_ipv4_and_packet_length() {
+        let ip = [10, 66, 66, 2];
+        let mut packet = [0u8; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet[12..16].copy_from_slice(&ip);
+        assert!(valid_tunnel_source(&packet, ip));
+        assert!(!valid_tunnel_source(&packet, [10, 66, 66, 3]));
+        assert!(!valid_tunnel_source(&packet[..19], ip));
+        packet[0] = 0x46;
+        assert!(!valid_tunnel_source(&packet, ip));
+    }
+
+    #[test]
+    fn credential_device_quota_preserves_already_bound_devices() {
+        let mut db = Database {
+            main_password: "owner".to_owned(),
+            ..Database::default()
+        };
+        for index in 0..MAX_DEVICES_PER_CREDENTIAL {
+            db.devices.insert(
+                index.to_string(),
+                ClientDevice {
+                    bound_password: "owner".to_owned(),
+                    ..ClientDevice::default()
+                },
+            );
+        }
+        assert_eq!(
+            getconf_credential_access(&db, "owner", "0"),
+            Ok(CredentialAccess::Main)
+        );
+        assert_eq!(
+            getconf_credential_access(&db, "owner", "new"),
+            Err("DENIED:device_limit")
+        );
+    }
 
     #[test]
     fn one_client_password_authorizes_multiple_devices() {

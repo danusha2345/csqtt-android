@@ -78,6 +78,7 @@ import com.csqtt.client.ui.design.CsqttMotion
 import com.csqtt.client.ui.design.CsqttShapes
 import com.csqtt.client.ui.dialogs.VkAuthDialog
 import com.csqtt.client.ui.utils.parseCsqttLink
+import com.csqtt.client.ui.utils.peerAddress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
@@ -87,6 +88,7 @@ class MainActivity : ComponentActivity() {
     private val appSettingsStore by lazy { SettingsStore(applicationContext) }
     private var renderUi by mutableStateOf(false)
     private var showVkAuthDialog by mutableStateOf(false)
+    private var pendingCsqttLink by mutableStateOf<String?>(null)
     private var batteryPromptInFlight = false
 
     private val batteryLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -183,6 +185,23 @@ class MainActivity : ComponentActivity() {
                     onDismiss = { showVkAuthDialog = false },
                 )
             }
+            pendingCsqttLink?.let { raw ->
+                val link = parseCsqttLink(raw) ?: return@let
+                AlertDialog(
+                    onDismissRequest = { pendingCsqttLink = null },
+                    title = { Text("Подключение по ссылке") },
+                    text = { Text("Импортировать и активировать VPN-профиль сервера ${link.peerAddress()}?") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingCsqttLink = null
+                            lifecycleScope.launch { appSettingsStore.importCsqttLink(raw) }
+                        }) { Text("Импортировать") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingCsqttLink = null }) { Text("Отмена") }
+                    },
+                )
+            }
         }
     }
 
@@ -195,10 +214,7 @@ class MainActivity : ComponentActivity() {
     private fun importCsqttLink(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val link = intent.dataString?.takeIf { parseCsqttLink(it) != null } ?: return
-        lifecycleScope.launch {
-            appSettingsStore.saveCsqttLink(link)
-            appSettingsStore.saveCsqttLinkMode(true)
-        }
+        pendingCsqttLink = link
     }
 
     private fun checkAndRequestNotifications() {

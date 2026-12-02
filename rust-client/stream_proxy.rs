@@ -84,6 +84,7 @@ fn deliver_inbound(streams: &mut HashMap<u64, mpsc::Sender<Inbound>>, id: u64, e
 
 pub async fn start(
     bind: &str,
+    password: Option<Arc<str>>,
     dispatcher: Arc<Dispatcher>,
     pool: Arc<PacketPool>,
     cancel: CancellationToken,
@@ -126,23 +127,27 @@ pub async fn start(
 
     let task = tokio::spawn(async move {
         let ids = AtomicU64::new(1);
+        let connections = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS));
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => return,
                 accepted = listener.accept() => accepted,
             };
             let Ok((socket, _)) = accepted else { continue };
-            if streams.lock().await.len() >= MAX_STREAMS {
+            let Ok(permit) = connections.clone().try_acquire_owned() else {
                 drop(socket);
                 continue;
-            }
+            };
             let id = ids.fetch_add(1, Ordering::Relaxed).max(1);
             let dispatcher = dispatcher.clone();
             let pool = pool.clone();
             let streams = streams.clone();
             let cancel = cancel.clone();
+            let password = password.clone();
             tokio::spawn(async move {
-                let _ = handle_client(socket, id, dispatcher, pool, streams, cancel).await;
+                let _permit = permit;
+                let _ =
+                    handle_client(socket, id, dispatcher, pool, streams, cancel, password).await;
             });
         }
     });
@@ -156,9 +161,14 @@ async fn handle_client(
     pool: Arc<PacketPool>,
     streams: Arc<Mutex<HashMap<u64, mpsc::Sender<Inbound>>>>,
     cancel: CancellationToken,
+    password: Option<Arc<str>>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
-    let target = read_handshake(&mut socket).await?;
+    let target = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_handshake(&mut socket, password.as_deref()),
+    )
+    .await??;
     let (tx, mut rx) = mpsc::channel(64);
     streams.lock().await.insert(stream_id, tx);
     let result = async {
@@ -200,7 +210,7 @@ async fn handle_client(
     result
 }
 
-async fn read_handshake(socket: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_handshake(socket: &mut TcpStream, password: Option<&str>) -> Result<Vec<u8>> {
     let mut greeting = [0u8; 2];
     socket.read_exact(&mut greeting).await?;
     if greeting[0] != 5 || greeting[1] == 0 {
@@ -208,11 +218,29 @@ async fn read_handshake(socket: &mut TcpStream) -> Result<Vec<u8>> {
     }
     let mut methods = vec![0u8; greeting[1] as usize];
     socket.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
+    let method = if password.is_some() { 2 } else { 0 };
+    if !methods.contains(&method) {
         socket.write_all(&[5, 0xff]).await?;
-        bail!("SOCKS5 client does not support no-auth mode");
+        bail!("SOCKS5 client does not support required auth method");
     }
-    socket.write_all(&[5, 0]).await?;
+    socket.write_all(&[5, method]).await?;
+    if let Some(expected) = password {
+        let version = socket.read_u8().await?;
+        let user_len = socket.read_u8().await? as usize;
+        let mut user = vec![0; user_len];
+        socket.read_exact(&mut user).await?;
+        let password_len = socket.read_u8().await? as usize;
+        let mut candidate = vec![0; password_len];
+        socket.read_exact(&mut candidate).await?;
+        let allowed = version == 1
+            && user == b"csqtt"
+            && aws_lc_rs::constant_time::verify_slices_are_equal(&candidate, expected.as_bytes())
+                .is_ok();
+        socket.write_all(&[1, if allowed { 0 } else { 1 }]).await?;
+        if !allowed {
+            bail!("SOCKS5 authentication failed");
+        }
+    }
     let mut request = [0u8; 4];
     socket.read_exact(&mut request).await?;
     if request[0] != 5 || request[1] != 1 || request[2] != 0 {
@@ -367,17 +395,35 @@ mod tests {
         });
         let (address, task) = start(
             "127.0.0.1:0",
+            Some(Arc::from("test-proxy-password")),
             dispatcher.clone(),
             pool.clone(),
             cancel.clone(),
         )
         .await
         .unwrap();
-        let mut client = TcpStream::connect(address).await.unwrap();
-        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut rejected = TcpStream::connect(address).await.unwrap();
+        rejected.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0u8; 2];
+        rejected.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0xff]);
+        let mut rejected = TcpStream::connect(address).await.unwrap();
+        rejected.write_all(&[5, 1, 2]).await.unwrap();
+        rejected.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 2]);
+        rejected.write_all(b"\x01\x05csqtt\x05wrong").await.unwrap();
+        rejected.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [1, 1]);
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&[5, 1, 2]).await.unwrap();
         client.read_exact(&mut method).await.unwrap();
-        assert_eq!(method, [5, 0]);
+        assert_eq!(method, [5, 2]);
+        client
+            .write_all(b"\x01\x05csqtt\x13test-proxy-password")
+            .await
+            .unwrap();
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [1, 0]);
         client.write_all(&[5, 1, 0, 3, 11]).await.unwrap();
         client.write_all(b"example.com").await.unwrap();
         client.write_all(&443u16.to_be_bytes()).await.unwrap();

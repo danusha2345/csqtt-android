@@ -278,24 +278,18 @@ async fn auth_middleware(
     if !cookie_tokens(request.headers()).is_empty() {
         response.headers_mut().insert(
             header::SET_COOKIE,
-            expired_session_cookie(state.app.secure_cookie)
-                .parse()
-                .unwrap(),
+            expired_session_cookie().parse().unwrap(),
         );
     }
     response
 }
 
-fn session_cookie(token: &str, secure: bool) -> String {
-    let secure_attribute = if secure { "; Secure" } else { "" };
-    format!(
-        "csqtt_session={token}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict{secure_attribute}"
-    )
+fn session_cookie(token: &str) -> String {
+    format!("csqtt_session={token}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict; Secure")
 }
 
-fn expired_session_cookie(secure: bool) -> String {
-    let secure_attribute = if secure { "; Secure" } else { "" };
-    format!("csqtt_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure_attribute}")
+fn expired_session_cookie() -> String {
+    "csqtt_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure".to_owned()
 }
 
 async fn client_config(
@@ -441,9 +435,7 @@ async fn root(State(state): State<WebState>, headers: HeaderMap) -> Response {
     if !cookie_tokens(&headers).is_empty() {
         response.headers_mut().insert(
             header::SET_COOKIE,
-            expired_session_cookie(state.app.secure_cookie)
-                .parse()
-                .unwrap(),
+            expired_session_cookie().parse().unwrap(),
         );
     }
     response
@@ -585,7 +577,7 @@ async fn login(
         )
             .into_response();
     }
-    let cookie = session_cookie(&token, state.app.secure_cookie);
+    let cookie = session_cookie(&token);
     (StatusCode::OK, [(header::SET_COOKIE, cookie)], "ok").into_response()
 }
 
@@ -634,10 +626,7 @@ async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
     }
     (
         StatusCode::OK,
-        [(
-            header::SET_COOKIE,
-            expired_session_cookie(state.app.secure_cookie),
-        )],
+        [(header::SET_COOKIE, expired_session_cookie())],
         "ok",
     )
         .into_response()
@@ -647,10 +636,7 @@ async fn logout_all(State(state): State<WebState>) -> Response {
     state.app.web_sessions.clear();
     (
         StatusCode::OK,
-        [(
-            header::SET_COOKIE,
-            expired_session_cookie(state.app.secure_cookie),
-        )],
+        [(header::SET_COOKIE, expired_session_cookie())],
         "ok",
     )
         .into_response()
@@ -998,11 +984,11 @@ async fn settings_post(
 ) -> Response {
     if let Some(password) = request.main_password.as_ref()
         && !password.is_empty()
-        && (password.len() < 4 || password.len() > 128)
+        && password.len() > 128
     {
         return (
             StatusCode::BAD_REQUEST,
-            "password length must be 4..128 or empty",
+            "password length must not exceed 128",
         )
             .into_response();
     }
@@ -1043,6 +1029,17 @@ async fn settings_post(
     let credentials_changed = request.main_password.is_some() || dns.is_some();
     let (revision, retired_main_password) = {
         let mut db = state.app.db.write().await;
+        if let Some(password) = request.main_password.as_ref()
+            && password != &db.main_password
+            && !password.is_empty()
+            && password.len() < crate::model::PASSWORD_LEN
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "new tunnel password must have at least 24 characters",
+            )
+                .into_response();
+        }
         let retired_main_password = if let Some(password) = request.main_password {
             (db.main_password != password)
                 .then(|| std::mem::replace(&mut db.main_password, password))
@@ -1443,6 +1440,7 @@ pub enum DualProtocolStream {
     Tls {
         stream: Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
         _permit: tokio::sync::OwnedSemaphorePermit,
+        read_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
     },
 }
 
@@ -1456,8 +1454,28 @@ impl tokio::io::AsyncRead for DualProtocolStream {
             DualProtocolStream::Plain { stream, .. } => {
                 std::pin::Pin::new(stream).poll_read(cx, buf)
             }
-            DualProtocolStream::Tls { stream, .. } => {
-                std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf)
+            DualProtocolStream::Tls {
+                stream,
+                read_deadline,
+                ..
+            } => {
+                use std::future::Future;
+                let before = buf.filled().len();
+                let result = std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf);
+                if let std::task::Poll::Ready(Ok(())) = &result
+                    && buf.filled().len() > before
+                {
+                    read_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(30));
+                }
+                if result.is_pending() && read_deadline.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "idle TLS connection",
+                    )));
+                }
+                result
             }
         }
     }
@@ -1473,8 +1491,20 @@ impl tokio::io::AsyncWrite for DualProtocolStream {
             DualProtocolStream::Plain { stream, .. } => {
                 std::pin::Pin::new(stream).poll_write(cx, buf)
             }
-            DualProtocolStream::Tls { stream, .. } => {
-                std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf)
+            DualProtocolStream::Tls {
+                stream,
+                read_deadline,
+                ..
+            } => {
+                let result = std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf);
+                if let std::task::Poll::Ready(Ok(written)) = &result
+                    && *written > 0
+                {
+                    read_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(30));
+                }
+                result
             }
         }
     }
@@ -1562,6 +1592,7 @@ where
                     DualProtocolStream::Tls {
                         stream: Box::new(tls_stream),
                         _permit: permit,
+                        read_deadline: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
                     },
                     service,
                 ))
@@ -2053,8 +2084,14 @@ pub async fn run(
     tokio::spawn(web_session_janitor(app.clone()));
     println!("[WEB] HTTP/HTTPS listening on 0.0.0.0:{}", app.web_port);
     let acceptor = DualAcceptor::new(tls_config);
-    axum_server::Server::bind(SocketAddr::from(([0, 0, 0, 0], app.web_port)))
-        .acceptor(acceptor)
+    let mut server = axum_server::Server::bind(SocketAddr::from(([0, 0, 0, 0], app.web_port)))
+        .acceptor(acceptor);
+    server
+        .http_builder()
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10));
+    server
         .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
     Ok(())
@@ -4309,13 +4346,51 @@ mod tests {
     }
 
     #[test]
-    fn web_cookie_secure_attribute_follows_configuration() {
-        let http = session_cookie("token", false);
-        let https = session_cookie("token", true);
-        assert!(!http.contains("; Secure"));
-        assert!(https.ends_with("; Secure"));
-        assert!(!expired_session_cookie(false).contains("; Secure"));
-        assert!(expired_session_cookie(true).ends_with("; Secure"));
+    fn web_cookie_always_requires_https() {
+        assert!(session_cookie("token").ends_with("; Secure"));
+        assert!(expired_session_cookie().ends_with("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn tls_connection_releases_idle_reader_after_handshake() {
+        use axum_server::accept::Accept;
+        use tokio::io::AsyncReadExt;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(identity.cert.der().clone()).unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+            identity.cert.pem().into_bytes(),
+            identity.key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = super::DualAcceptor::new(config);
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            acceptor.accept(socket, ()).await.unwrap().0
+        };
+        let connect = async {
+            let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config))
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    socket,
+                )
+                .await
+                .unwrap()
+        };
+        let (mut stream, _client) = tokio::join!(serve, connect);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        let error = stream.read(&mut [0u8; 1]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

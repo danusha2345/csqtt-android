@@ -125,6 +125,10 @@ struct Arguments {
     tun_peer_check: bool,
     #[arg(long, default_value = "")]
     socks5: String,
+    #[arg(long)]
+    socks5_auth: bool,
+    #[arg(skip)]
+    socks5_password: String,
     #[arg(long, default_value_t = false)]
     validate_vk_hashes: bool,
     #[arg(long, default_value_t = false)]
@@ -283,6 +287,11 @@ async fn run(arguments: Arguments) -> Result<()> {
     if !arguments.socks5.is_empty() && tun_modes != 0 {
         bail!("--socks5 and TUN mode are mutually exclusive");
     }
+    if arguments.socks5_auth
+        && (arguments.socks5.is_empty() || arguments.socks5_password.is_empty())
+    {
+        bail!("--socks5-auth requires a SOCKS5 listener and a separate password in credentials");
+    }
     if !arguments.tun_config_hook.is_empty() && arguments.tun_device.is_empty() {
         bail!("--tun-config-hook requires --tun-device");
     }
@@ -321,6 +330,8 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         let (address, task) = stream_proxy::start(
             &arguments.socks5,
+            (!arguments.socks5_password.is_empty())
+                .then(|| Arc::from(arguments.socks5_password.as_str())),
             dispatcher.clone(),
             pool.clone(),
             cancel.clone(),
@@ -633,6 +644,8 @@ async fn run_tun_config_hook(
 struct StdinCredentials {
     password: String,
     vk: String,
+    #[serde(default)]
+    socks5_password: String,
 }
 
 fn apply_stdin_credentials(arguments: &mut Arguments, line: &str) -> Result<()> {
@@ -660,6 +673,12 @@ fn apply_credentials_json(arguments: &mut Arguments, payload: &str) -> Result<()
     }
     arguments.password = credentials.password;
     arguments.vk = credentials.vk;
+    if !credentials.socks5_password.is_empty()
+        && !(16..=255).contains(&credentials.socks5_password.len())
+    {
+        bail!("некорректная длина пароля SOCKS5");
+    }
+    arguments.socks5_password = credentials.socks5_password;
     Ok(())
 }
 

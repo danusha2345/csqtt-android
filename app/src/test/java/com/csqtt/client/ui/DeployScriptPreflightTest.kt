@@ -56,14 +56,16 @@ class DeployScriptPreflightTest {
         assertTrue(installBranch.contains("local total_started=\$SECONDS\n            detect_os\n            require_runtime_tools"))
 
         val client = deployOperations()
-        assertTrue(client.indexOf("bash /tmp/deploy.sh prepare") < client.indexOf("/tmp/.csqtt-upload-server"))
-        assertTrue(client.indexOf("/tmp/.csqtt-upload-server") < client.indexOf("bash /tmp/deploy.sh install"))
+        assertTrue(client.indexOf("bash ./deploy.sh prepare") < client.indexOf("sshClient.upload(serverFile"))
+        assertTrue(client.indexOf("sshClient.upload(serverFile") < client.indexOf("bash ./deploy.sh install"))
+        assertTrue(client.contains("sha256sum -c"))
+        assertFalse(client.contains("bash /tmp/deploy.sh"))
     }
 
     @Test
     fun `activation uses direct runtime paths and has no staged candidate`() {
         val deploy = script()
-        assertTrue(deploy.contains("readonly UPLOAD_BINARY=\"/tmp/.csqtt-upload-server\""))
+        assertTrue(deploy.contains("valid_upload_dir"))
         assertTrue(deploy.contains("install -m 0755 \"\$UPLOAD_BINARY\" /usr/local/bin/csqtt"))
         assertTrue(deploy.contains("install -m 0600 \"\$UPLOAD_ENV_FILE\" \"\$CSQTT_ENV_FILE\""))
         assertTrue(deploy.contains("rm -f /usr/local/bin/csqtt"))

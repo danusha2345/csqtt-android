@@ -35,9 +35,10 @@ readonly CSQTT_LEGACY_MIGRATION_JSON="passwords.json"
 readonly CSQTT_LEGACY_MIGRATION_IMPORTED_JSON="passwords.json.imported"
 readonly CSQTT_ENV_FILE="${CSQTT_CONFIG_DIR}/csqtt.env"
 readonly CSQTT_DEPLOY_OVERRIDES_FILE="${CSQTT_CONFIG_DIR}/deploy-overrides.json"
-readonly UPLOAD_BINARY="/tmp/.csqtt-upload-server"
-readonly UPLOAD_ENV_FILE="/tmp/.csqtt-upload-web.env"
-readonly UPLOAD_OVERRIDES_FILE="/tmp/.csqtt-upload-overrides.json"
+readonly UPLOAD_DIR="${CSQTT_UPLOAD_DIR:-}"
+readonly UPLOAD_BINARY="${UPLOAD_DIR}/server"
+readonly UPLOAD_ENV_FILE="${UPLOAD_DIR}/web.env"
+readonly UPLOAD_OVERRIDES_FILE="${UPLOAD_DIR}/overrides.json"
 readonly CSQTT_SYSCTL_FILE="/etc/sysctl.d/99-csqtt.conf"
 readonly CSQTT_UDP_SYSCTL_FILE="/etc/sysctl.d/99-csqtt-udp-buffers.conf"
 readonly IPT_COMMENT="CSQTT_MANAGED"
@@ -495,7 +496,9 @@ cleanup_deploy_uploads() {
     local docker_context="$DOCKER_CONTEXT_DIR"
     DOCKER_CONTEXT_DIR=""
     remove_managed_work_dir "$docker_context" || true
-    rm -f -- "$UPLOAD_BINARY" "$UPLOAD_ENV_FILE" "$UPLOAD_OVERRIDES_FILE"
+    if valid_upload_dir; then
+        rm -f -- "$UPLOAD_BINARY" "$UPLOAD_ENV_FILE" "$UPLOAD_OVERRIDES_FILE"
+    fi
 }
 
 validate_candidate_environment() {
@@ -510,8 +513,20 @@ validate_candidate_environment() {
         die "В deploy-конфигурации отсутствует device_id" "$EXIT_PREFLIGHT_FAILED"
 }
 
+valid_upload_dir() {
+    [[ "$UPLOAD_DIR" =~ ^/tmp/csqtt-deploy\.[A-Za-z0-9]{8,}$ ]] &&
+        [ -d "$UPLOAD_DIR" ] && [ ! -L "$UPLOAD_DIR" ] &&
+        [ "$(stat -c %a -- "$UPLOAD_DIR")" = 700 ] &&
+        { [ "$(stat -c %u -- "$UPLOAD_DIR")" = "${SUDO_UID:-0}" ] ||
+          [ "$(stat -c %u -- "$UPLOAD_DIR")" = 0 ]; }
+}
+
 prepare_uploaded_release() {
     DEPLOY_PHASE="preflight"
+    valid_upload_dir || die "Небезопасный каталог загрузки" "$EXIT_PREFLIGHT_FAILED"
+    for file in "$UPLOAD_BINARY" "$UPLOAD_ENV_FILE" "$UPLOAD_OVERRIDES_FILE"; do
+        [ ! -L "$file" ] || die "Символическая ссылка в каталоге загрузки" "$EXIT_PREFLIGHT_FAILED"
+    done
     [ -f "$UPLOAD_BINARY" ] && [ -s "$UPLOAD_BINARY" ] || \
         die "Новый бинарник не загружен или пуст" "$EXIT_PREFLIGHT_FAILED"
     [ -f "$UPLOAD_ENV_FILE" ] && [ -s "$UPLOAD_ENV_FILE" ] || \
@@ -1361,14 +1376,11 @@ ensure_docker() {
             pkg_install docker || die "Не удалось установить Docker Engine"
         else
             pkg_install ca-certificates curl || die "Не удалось установить curl и ca-certificates для Docker"
-            local installer
-            installer="$(mktemp)"
-            curl -fsSL https://get.docker.com -o "$installer" || die "Не удалось загрузить официальный установщик Docker"
-            sh "$installer" >>"$LOG_FILE" 2>&1 || {
-                rm -f "$installer"
-                die "Не удалось установить Docker Engine"
-            }
-            rm -f "$installer"
+            if [ "$PKG_MGR" = "apt" ]; then
+                pkg_install docker.io || die "Не удалось установить Docker из репозитория ОС"
+            else
+                pkg_install moby-engine || die "Установите Docker Engine из доверенного репозитория ОС вручную"
+            fi
         fi
     fi
 
@@ -1454,7 +1466,7 @@ write_csqtt_dockerfile() {
     cat > "$target" << 'DOCKERFILE'
 # SPDX-FileCopyrightText: 2026 amurcanov
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-FROM debian:13-slim
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates iproute2 iptables procps && rm -rf /var/lib/apt/lists/*
 COPY csqtt /usr/local/bin/csqtt
 COPY network-up.sh /usr/local/lib/csqtt/network-up.sh

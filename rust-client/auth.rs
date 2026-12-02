@@ -70,6 +70,20 @@ impl std::fmt::Display for CallUnavailable {
 
 impl std::error::Error for CallUnavailable {}
 
+#[derive(Debug)]
+pub struct GuestAuthorizationRequired;
+
+impl std::fmt::Display for GuestAuthorizationRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "VK требует авторизацию для входа; анонимные звонки отключены"
+        )
+    }
+}
+
+impl std::error::Error for GuestAuthorizationRequired {}
+
 pub struct VkAuth {
     mode: Arc<str>,
     auto_js: Option<Arc<CredentialBroker>>,
@@ -137,6 +151,9 @@ impl VkAuth {
                             crate::log_error!("[VK JS] Переход на Авто #{credential_id} выполнен");
                             Ok(credentials)
                         }
+                        Err(auto_error) if auto_error.is::<GuestAuthorizationRequired>() => {
+                            Err(auto_error)
+                        }
                         Err(auto_error) => {
                             crate::log_error!(
                                 "[VK JS] Переход на Авто #{credential_id} не выполнен: {auto_error:#}"
@@ -158,6 +175,11 @@ impl VkAuth {
                 Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
                     return Err(error);
                 }
+                Err(error)
+                    if error.is::<GuestAuthorizationRequired>() || self.credentials.is_empty() =>
+                {
+                    return Err(error);
+                }
                 Err(error) => crate::log_error!(
                     "[STREAM {stream_id}] [VK Auth] VK Calls path failed after 2 attempts ({error}), falling back to auto captcha"
                 ),
@@ -166,6 +188,9 @@ impl VkAuth {
             crate::log_error!(
                 "[STREAM {stream_id}] [VK Auth] Legacy mode selected, skipping VK Calls path"
             );
+        }
+        if self.credentials.is_empty() {
+            bail!("FATAL_AUTH: Legacy VK credentials are not configured");
         }
         let cookie_jar = Arc::new(Jar::default());
         let mut last_error = None;
@@ -209,6 +234,7 @@ impl VkAuth {
                 Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
                     return Err(error);
                 }
+                Err(error) if error.is::<GuestAuthorizationRequired>() => return Err(error),
                 Err(error) => {
                     crate::log_error!(
                         "[STREAM {stream_id}] [VK Auth] Failed with client_id={}: {error}",
@@ -246,6 +272,7 @@ impl VkAuth {
                 Err(error) if error.downcast_ref::<CallUnavailable>().is_some() => {
                     return Err(error);
                 }
+                Err(error) if error.is::<GuestAuthorizationRequired>() => return Err(error),
                 Err(error) => {
                     last_error = Some(error);
                     if attempt < 2 {
@@ -509,6 +536,9 @@ fn classify_vk_hash_error(response: &Value) -> Result<Option<VkHashCheck>> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error).to_owned();
+    if guest_authorization_required(&message) {
+        return Ok(Some(VkHashCheck::Unavailable { message }));
+    }
     if is_fatal_call_error(code, &message) {
         return Ok(Some(VkHashCheck::Invalid { code, message }));
     }
@@ -721,6 +751,9 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error);
+    if guest_authorization_required(message) {
+        return Err(GuestAuthorizationRequired.into());
+    }
     if is_fatal_call_error(code, message) {
         return Err(CallUnavailable {
             code,
@@ -733,6 +766,11 @@ fn check_fatal_call(response: &Value) -> Result<()> {
 
 fn is_fatal_call_code(code: i64) -> bool {
     code == 951 || code == 954 || (9000..=9999).contains(&code)
+}
+
+fn guest_authorization_required(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    normalized.contains("anonymous calls are disabled") || normalized.contains("call requires auth")
 }
 
 fn is_fatal_call_error(code: i64, message: &str) -> bool {
@@ -754,6 +792,9 @@ fn check_ok_error(response: &Value) -> Result<()> {
     let code = error_code(response.get("error_code"));
     if code != 0 {
         let message = vk_error_message(response);
+        if guest_authorization_required(message) {
+            return Err(GuestAuthorizationRequired.into());
+        }
         if is_fatal_call_error(code, message) {
             return Err(CallUnavailable {
                 code,
@@ -864,46 +905,21 @@ fn unix_seconds() -> i64 {
 }
 
 fn load_credentials(client_ids: &[String]) -> Vec<VkCredentials> {
-    let known = |id: &str| match id {
-        "8202606" => Some("lMRsTiMCyPnp5vfoldmn"),
-        "6287487" => Some("MuAxFaKDYDOICzGnEOhp"),
-        _ => None,
+    let Ok(value) = std::env::var("CSQTT_VK_CREDENTIALS") else {
+        return Vec::new();
     };
-    let from_ids: Vec<_> = client_ids
-        .iter()
-        .filter_map(|id| known(id.trim()).map(|secret| (id.trim(), secret)))
-        .map(|(id, secret)| VkCredentials {
-            client_id: Arc::from(id),
-            client_secret: Arc::from(secret),
+    value
+        .split(',')
+        .filter_map(|pair| pair.trim().split_once(':'))
+        .filter(|(id, secret)| !id.trim().is_empty() && !secret.trim().is_empty())
+        .filter(|(id, _)| {
+            client_ids.is_empty() || client_ids.iter().any(|item| item.trim() == id.trim())
         })
-        .collect();
-    if !from_ids.is_empty() {
-        return from_ids;
-    }
-    if let Ok(value) = std::env::var("CSQTT_VK_CREDENTIALS") {
-        let parsed: Vec<_> = value
-            .split(',')
-            .filter_map(|pair| pair.trim().split_once(':'))
-            .filter(|(id, secret)| !id.trim().is_empty() && !secret.trim().is_empty())
-            .map(|(id, secret)| VkCredentials {
-                client_id: Arc::from(id.trim()),
-                client_secret: Arc::from(secret.trim()),
-            })
-            .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-    vec![
-        VkCredentials {
-            client_id: Arc::from("8202606"),
-            client_secret: Arc::from("lMRsTiMCyPnp5vfoldmn"),
-        },
-        VkCredentials {
-            client_id: Arc::from("6287487"),
-            client_secret: Arc::from("MuAxFaKDYDOICzGnEOhp"),
-        },
-    ]
+        .map(|(id, secret)| VkCredentials {
+            client_id: Arc::from(id.trim()),
+            client_secret: Arc::from(secret.trim()),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -985,6 +1001,24 @@ mod tests {
                 message: "Requested call not found for this link".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn guest_access_denial_does_not_invalidate_call_link() {
+        for code in [960, 9005] {
+            let response = serde_json::json!({
+                "error": {"error_code": code, "error_msg": "Call requires auth: anonymous calls are disabled"}
+            });
+            assert!(matches!(
+                classify_vk_hash_error(&response).unwrap(),
+                Some(VkHashCheck::Unavailable { .. })
+            ));
+            assert!(
+                check_vk_error(&response)
+                    .unwrap_err()
+                    .is::<GuestAuthorizationRequired>()
+            );
+        }
     }
 
     #[test]

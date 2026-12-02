@@ -971,6 +971,9 @@ object TunnelManager {
             val credentials = JSONObject()
                 .put("password", params.connectionPassword)
                 .put("vk", hashList.joinToString(","))
+            if (params.proxyMode == CsqttConstants.Proxy.MODE_SOCKS5) {
+                credentials.put("socks5_password", LocalSocks5Credentials.password(context))
+            }
             val stdin = StringBuilder("CSQTT_CREDENTIALS|")
                 .append(credentials)
                 .append('\n')

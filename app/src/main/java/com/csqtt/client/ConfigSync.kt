@@ -11,15 +11,12 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.X509TrustManager
 
 internal data class RemoteClientConfig(
     val active: Boolean,
@@ -41,17 +38,6 @@ internal object ConfigSyncClient {
     private val random = SecureRandom()
     private val base64Encoder = Base64.getUrlEncoder().withoutPadding()
     private val base64Decoder = Base64.getUrlDecoder()
-    private val envelopeSslSocketFactory by lazy {
-        val trustManager = object : X509TrustManager {
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-        }
-        SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(trustManager), random)
-        }.socketFactory
-    }
-
     suspend fun fetch(peer: String, password: String, webPort: Int): Result<RemoteClientConfig> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -68,10 +54,7 @@ internal object ConfigSyncClient {
                 val nonceText = base64Encoder.encodeToString(requestNonce)
                 val signature = requestSignature(keys.auth, path, timestamp, nonceText)
                 val connection = (endpoint.openConnection() as HttpsURLConnection).apply {
-                    // The server certificate is self-signed by default. This connection is still
-                    // authenticated end-to-end by the password-derived HMAC envelope below.
-                    sslSocketFactory = envelopeSslSocketFactory
-                    hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                    // Use Android TLS trust and hostname validation before sending credentials.
                     instanceFollowRedirects = false
                     requestMethod = "GET"
                     connectTimeout = 10_000

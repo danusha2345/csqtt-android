@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.csqtt.client.SettingsStore
+import com.csqtt.client.LocalSocks5Credentials
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelAuthSnapshot
 import com.csqtt.client.CsqttConstants
@@ -175,6 +176,7 @@ internal fun SettingsTabContent(
     var peerPortSaveJob by remember { mutableStateOf<Job?>(null) }
     var peerPortEdited by rememberSaveable(activeProfile) { mutableStateOf(false) }
     var proxyPortInput by rememberSaveable(activeProfile) { mutableStateOf(savedProxyPort.toString()) }
+    var visibleProxyPassword by remember { mutableStateOf<String?>(null) }
     var linkSaveJob by remember { mutableStateOf<Job?>(null) }
     var linkText by remember { mutableStateOf(csqttLink) }
     var loadedLinkMode by remember(activeProfile) { mutableStateOf<Boolean?>(null) }
@@ -772,6 +774,16 @@ internal fun SettingsTabContent(
                             shape = CsqttShapes.Control,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        TextButton(onClick = {
+                            visibleProxyPassword = if (visibleProxyPassword == null) LocalSocks5Credentials.password(context) else null
+                        }) {
+                            Text(if (visibleProxyPassword == null) "Показать данные SOCKS5" else "Скрыть данные SOCKS5")
+                        }
+                        visibleProxyPassword?.let { password ->
+                            androidx.compose.foundation.text.selection.SelectionContainer {
+                                Text("Логин: csqtt\nПароль: $password")
+                            }
+                        }
                     }
                 }
 

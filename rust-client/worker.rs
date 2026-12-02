@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 use crate::{
-    auth::{CallUnavailable, TurnCredentials, VkAuth},
+    auth::{CallUnavailable, GuestAuthorizationRequired, TurnCredentials, VkAuth},
     dispatcher::Dispatcher,
     events::Events,
     obfs::ObfsMode,
@@ -517,6 +517,16 @@ impl GroupCredentials {
                 state.reserve()
             }
             Err(error) => {
+                if error.is::<GuestAuthorizationRequired>() {
+                    crate::log_error!("[VK Auth] {error}: остановка попыток для текущего звонка");
+                    self.availability.mark_unavailable();
+                    return None;
+                }
+                if is_permanent_auth_error(&error.to_string()) {
+                    crate::log_error!("[VK Auth] {error}: остановка повторных попыток");
+                    self.context.cancel.cancel();
+                    return None;
+                }
                 if let Some(call) = error.downcast_ref::<CallUnavailable>() {
                     crate::log_error!(
                         "[КРЕД #{}] Звонок VK недоступен, хеш {short_hash}... отключён: {call}",

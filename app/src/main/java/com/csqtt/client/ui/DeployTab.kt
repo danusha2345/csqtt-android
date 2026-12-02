@@ -213,6 +213,8 @@ internal fun DeployTab(
     var showPanelInfoDialog by rememberSaveable(savedSettings.profile) { mutableStateOf(false) }
     var showSshKeysDialog by rememberSaveable(savedSettings.profile) { mutableStateOf(false) }
     var showDockerInfoDialog by rememberSaveable(savedSettings.profile) { mutableStateOf(false) }
+    var pendingSshUninstall by remember { mutableStateOf<Boolean?>(null) }
+    var expectedFingerprint by remember { mutableStateOf("") }
 
     LaunchedEffect(savedSettings.profile, savedIp, savedDns1, savedDns2) {
         if (!generalEdited) {
@@ -280,9 +282,14 @@ internal fun DeployTab(
         showValidation = showValidation,
     )
 
-    fun startDeploy() {
+    fun startDeploy(expectedHostKey: String = "") {
         if (DeployManager.isDeploying.value) return
         val ports = resolveServerPorts(savedManualPorts, sshPort, peerPort, webPort)
+        if (!SshHostKeyPins.hasPin(context, host, ports.ssh) && expectedHostKey.isEmpty()) {
+            expectedFingerprint = ""
+            pendingSshUninstall = false
+            return
+        }
         val effectiveSshPort = ports.ssh
         val effectivePeerPort = ports.peer
         val effectiveWebPort = ports.web
@@ -318,6 +325,7 @@ internal fun DeployTab(
                     keyPassphrase = deployKeyPassphrase,
                     certificate = deployCertificate,
                     installInDocker = dockerInstall,
+                    expectedHostKey = expectedHostKey,
                 )
                 if (success) {
                     showDeployToast(context, "Установка успешно завершена")
@@ -345,9 +353,14 @@ internal fun DeployTab(
         }
     }
 
-    fun startUninstall() {
+    fun startUninstall(expectedHostKey: String = "") {
         if (DeployManager.isDeploying.value) return
         val ports = resolveServerPorts(savedManualPorts, sshPort, peerPort, webPort)
+        if (!SshHostKeyPins.hasPin(context, host, ports.ssh) && expectedHostKey.isEmpty()) {
+            expectedFingerprint = ""
+            pendingSshUninstall = true
+            return
+        }
         val effectiveSshPort = ports.ssh
         val effectivePeerPort = ports.peer
         val uninstallPrivateKey = if (savedSshKeysMode) savedSshPrivateKey else ""
@@ -370,6 +383,7 @@ internal fun DeployTab(
                     privateKey = uninstallPrivateKey,
                     keyPassphrase = uninstallKeyPassphrase,
                     certificate = uninstallCertificate,
+                    expectedHostKey = expectedHostKey,
                 )
                 if (success) {
                     showDeployToast(context, "Удаление успешно завершено")
@@ -524,5 +538,32 @@ internal fun DeployTab(
 
     if (showDockerInfoDialog) {
         DockerInstallInfoDialog(onDismiss = { showDockerInfoDialog = false })
+    }
+    pendingSshUninstall?.let { uninstall ->
+        AlertDialog(
+            onDismissRequest = { pendingSshUninstall = null },
+            title = { Text("Проверка ключа SSH") },
+            text = {
+                Column {
+                    Text("Введите SHA256-отпечаток ключа сервера $host из доверенной консоли VPS. SSH-пароль передаётся только после сверки.")
+                    OutlinedTextField(
+                        value = expectedFingerprint,
+                        onValueChange = { expectedFingerprint = it.trim() },
+                        label = { Text("SHA256:…") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = SshHostKeyPins.validFingerprint(expectedFingerprint),
+                    onClick = {
+                        pendingSshUninstall = null
+                        if (uninstall) startUninstall(expectedFingerprint) else startDeploy(expectedFingerprint)
+                    },
+                ) { Text("Продолжить") }
+            },
+            dismissButton = { TextButton(onClick = { pendingSshUninstall = null }) { Text("Отмена") } },
+        )
     }
 }

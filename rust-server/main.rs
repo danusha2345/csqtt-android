@@ -124,7 +124,7 @@ struct Args {
         long,
         env = "CSQTT_SECURE_COOKIE",
         default_value_t = false,
-        help = "Выдавать cookie только по HTTPS"
+        help = "Устаревший параметр: cookie всегда только по HTTPS"
     )]
     secure_cookie: bool,
 
@@ -205,7 +205,6 @@ pub struct App {
     pub web_port: u16,
     pub web_user: String,
     pub web_pass: String,
-    pub secure_cookie: bool,
     pub fec_profile: protocol::FecProfile,
     pub sessions: DashMap<u64, Arc<Session>>,
     pub proxy_streams: DashMap<(u64, u64), tokio::sync::mpsc::Sender<stream_proxy::StreamInput>>,
@@ -1820,7 +1819,7 @@ fn print_cli_help() {
   --web-user ЛОГИН            Логин веб-панели\n  \
   --web-pass ПАРОЛЬ           Пароль веб-панели\n  \
   --dns IP[,IP]               Один или два DNS IPv4-адреса\n  \
-  --secure-cookie             Выдавать cookie только по HTTPS\n"
+  --secure-cookie             Устаревший параметр: cookie всегда только по HTTPS\n"
     );
 }
 
@@ -1890,6 +1889,8 @@ async fn async_main() -> Result<()> {
     }
 
     let args = Args::parse();
+    // Keep accepting the legacy flag; HTTPS cookies are now mandatory.
+    let _ = args.secure_cookie;
     net_setup::initialize()?;
 
     if args.start {
@@ -1980,7 +1981,7 @@ async fn async_main() -> Result<()> {
     }
     if db.main_password.is_empty() {
         db.main_password = random_password() + &random_password();
-        println!("[INIT] generated main password: {}", db.main_password);
+        println!("[INIT] generated main password; available in the authenticated web panel");
     }
 
     let configured_dns = args
@@ -2039,7 +2040,6 @@ async fn async_main() -> Result<()> {
         web_port: args.web_port,
         web_user: args.web_user,
         web_pass,
-        secure_cookie: args.secure_cookie,
         fec_profile: args.fec,
         sessions: DashMap::new(),
         proxy_streams: DashMap::new(),

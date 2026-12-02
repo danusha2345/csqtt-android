@@ -32,6 +32,7 @@ dashmap = "6.1"
 hex = "0.4"
 hkdf = "0.13.0"
 hmac = "0.13.0"
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }

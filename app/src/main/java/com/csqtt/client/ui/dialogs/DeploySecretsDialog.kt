@@ -76,7 +76,8 @@ fun DeploySecretsDialog(
                 val invalidHint: @Composable () -> Unit = {
                     Text("Разрешена «Латиница» и «Цифры»", color = MaterialTheme.colorScheme.error)
                 }
-                val isPasswordValid = passInput.isNotEmpty() && passInput.matches(allowedChars)
+                val isPasswordValid = passInput.isNotEmpty() && passInput.matches(allowedChars) &&
+                    (passInput.length >= 24 || passInput == initialMainPass)
                 val isWebLoginValid = webLoginInput.isNotEmpty() && webLoginInput.matches(allowedChars)
                 val isWebPassValid = webPassInput.isNotEmpty() && webPassInput.matches(allowedChars)
 
@@ -93,7 +94,13 @@ fun DeploySecretsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     shape = CsqttShapes.Control,
                     isError = !isPasswordValid,
-                    supportingText = if (passInput.isNotEmpty() && !isPasswordValid) invalidHint else null,
+                    supportingText = {
+                        if (passInput.isNotEmpty() && !passInput.matches(allowedChars)) {
+                            invalidHint()
+                        } else {
+                            Text("Для нового пароля используйте не менее 24 случайных символов")
+                        }
+                    },
                     visualTransformation = if (passwordsVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
@@ -102,6 +109,11 @@ fun DeploySecretsDialog(
                         }
                     },
                 )
+                TextButton(onClick = {
+                    val random = java.security.SecureRandom()
+                    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+                    passInput = (1..24).map { alphabet[random.nextInt(alphabet.length)] }.joinToString("")
+                }) { Text("Сгенерировать пароль") }
 
                 Spacer(Modifier.height(16.dp))
                 HorizontalDivider()

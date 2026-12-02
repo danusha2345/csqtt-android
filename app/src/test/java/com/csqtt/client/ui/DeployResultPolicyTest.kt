@@ -8,22 +8,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.security.PublicKey
+import java.security.KeyPairGenerator
 
 class DeployResultPolicyTest {
-    private fun publicKey(bytes: ByteArray) = object : PublicKey {
-        override fun getAlgorithm() = "test"
-        override fun getFormat() = "RAW"
-        override fun getEncoded() = bytes
-    }
-
     @Test
     fun sshHostKeyFingerprintIsStableAndBoundToKeyBytes() {
-        val first = SshHostKeyPins.fingerprint(publicKey(byteArrayOf(1, 2, 3)))
-        val same = SshHostKeyPins.fingerprint(publicKey(byteArrayOf(1, 2, 3)))
-        val changed = SshHostKeyPins.fingerprint(publicKey(byteArrayOf(1, 2, 4)))
+        val generator = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+        val key = generator.generateKeyPair().public
+        val first = SshHostKeyPins.fingerprint(key)
+        val same = SshHostKeyPins.fingerprint(key)
+        val changed = SshHostKeyPins.fingerprint(generator.generateKeyPair().public)
         assertEquals(first, same)
         assertFalse(first == changed)
+        assertTrue(SshHostKeyPins.validFingerprint(first))
         assertEquals("vps.example:2222", SshHostKeyPins.key("VPS.EXAMPLE", 2222))
     }
 

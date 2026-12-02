@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hkdf::Hkdf;
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, RngCore, rngs::OsRng};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -18,7 +18,7 @@ use std::{
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const MAX_PASSWORDS: usize = 20;
-pub const PASSWORD_LEN: usize = 16;
+pub const PASSWORD_LEN: usize = 24;
 pub const PASS_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
 static DATABASE_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -519,10 +519,8 @@ pub fn refresh_cached_now() -> u64 {
 }
 
 pub fn random_password() -> String {
-    let mut data = [0u8; PASSWORD_LEN];
-    OsRng.fill_bytes(&mut data);
-    data.iter()
-        .map(|v| PASS_CHARS[*v as usize % PASS_CHARS.len()] as char)
+    (0..PASSWORD_LEN)
+        .map(|_| PASS_CHARS[OsRng.gen_range(0..PASS_CHARS.len())] as char)
         .collect()
 }
 

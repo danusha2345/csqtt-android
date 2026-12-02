@@ -10,6 +10,7 @@ import com.csqtt.client.TunnelManager
 import net.schmizz.sshj.SSHClient as SshjClient
 import net.schmizz.sshj.xfer.FileSystemFile
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
+import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.method.AuthKeyboardInteractive
 import net.schmizz.sshj.userauth.method.PasswordResponseProvider
@@ -242,7 +243,7 @@ private class DeploySSHClient(
 
     fun execResult(command: String, timeout: Long = CMD_TIMEOUT): SSHExecResult {
         if (!ensureConnected("команда")) {
-            DeployManager.writeError("SSH exec: клиент отключён перед командой: ${command.take(80)}")
+            DeployManager.writeError("SSH exec: клиент отключён перед командой")
             return SSHExecResult("error: session is down", -1)
         }
 
@@ -313,14 +314,14 @@ private class DeploySSHClient(
             stderrDone.await(2, TimeUnit.SECONDS)
 
             if (!finished) {
-                DeployManager.writeError("SSH timeout (${timeout / 1000}s): ${command.take(80)}")
+                DeployManager.writeError("SSH timeout (${timeout / 1000}s)")
                 return SSHExecResult("error: timeout", -1)
             }
 
             remoteCmd.join(3, TimeUnit.SECONDS)
             SSHExecResult(result.toString(), remoteCmd.exitStatus ?: -1)
         } catch (e: Exception) {
-            DeployManager.writeError("SSH exec error: ${e.message} | cmd: ${command.take(80)}")
+            DeployManager.writeError("SSH exec error: ${e.message}")
             TunnelManager.addDeployErrorLog("SSH exec error: ${e.message}")
             SSHExecResult("error: ${e.message}", -1)
         } finally {
@@ -402,7 +403,7 @@ private class DeploySSHClient(
                         DeployManager.updateProgress(percent * 0.5f, "Загрузка: $label (${(percent * 100).toInt()}%)")
                     }
                 }
-                val moveRes = execResult(rootCommand("mv -f '$tempRemote' '$remotePath' && chmod 0755 '$remotePath'"), 30000L)
+                val moveRes = execResult(rootCommand("mv -f '$tempRemote' '$remotePath' && chmod 0600 '$remotePath'"), 30000L)
                 if (moveRes.exitStatus == 0) {
                     TunnelManager.addDeploySuccessLog("Загружено (Stream): $label")
                     return
@@ -427,30 +428,37 @@ private class DeploySSHClient(
 private val bcInitialized = AtomicBoolean(false)
 
 internal object SshHostKeyPins {
-    private const val PREFS_NAME = "ssh_host_key_pins"
+    private const val PREFS_NAME = "ssh_verified_host_key_pins"
 
     internal fun key(host: String, port: Int): String = "${host.lowercase()}:$port"
 
     internal fun fingerprint(publicKey: PublicKey): String =
-        java.util.Base64.getEncoder().encodeToString(
-            MessageDigest.getInstance("SHA-256").digest(publicKey.encoded),
+        "SHA256:" + java.util.Base64.getEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(Buffer.PlainBuffer().putPublicKey(publicKey).compactData),
         )
 
-    internal fun verify(context: Context, host: String, port: Int, publicKey: PublicKey): Boolean {
+    internal fun hasPin(context: Context, host: String, port: Int): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).contains(key(host, port))
+
+    internal fun validFingerprint(value: String): Boolean = Regex("^SHA256:[A-Za-z0-9+/]{43}$").matches(value)
+
+    internal fun verify(context: Context, host: String, port: Int, publicKey: PublicKey, expected: String): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = key(host, port)
         val candidate = fingerprint(publicKey)
         synchronized(this) {
             val pinned = prefs.getString(key, null)
             if (pinned != null) return MessageDigest.isEqual(pinned.toByteArray(), candidate.toByteArray())
+            if (!validFingerprint(expected) ||
+                !MessageDigest.isEqual(expected.toByteArray(), candidate.toByteArray())) return false
             return prefs.edit().putString(key, candidate).commit()
         }
     }
 }
 
-private class TofuHostKeyVerifier(private val context: Context) : HostKeyVerifier {
+private class PinnedHostKeyVerifier(private val context: Context, private val expected: String) : HostKeyVerifier {
     override fun verify(hostname: String, port: Int, key: PublicKey): Boolean =
-        SshHostKeyPins.verify(context, hostname, port, key)
+        SshHostKeyPins.verify(context, hostname, port, key, expected)
 
     override fun findExistingAlgorithms(hostname: String, port: Int): List<String> = emptyList()
 }
@@ -470,6 +478,7 @@ private fun createSSHClient(
     port: Int = 22,
     privateKey: String = "",
     keyPassphrase: String = "",
+    expectedHostKey: String = "",
 ): SshjClient {
     require(host.isNotBlank()) { "SSH host is empty" }
     require(user.isNotBlank()) { "SSH login is empty" }
@@ -481,7 +490,7 @@ private fun createSSHClient(
     val ssh = SshjClient()
     ssh.connectTimeout = 30000
     ssh.timeout = 300000
-    ssh.addHostKeyVerifier(TofuHostKeyVerifier(context.applicationContext))
+    ssh.addHostKeyVerifier(PinnedHostKeyVerifier(context.applicationContext, expectedHostKey))
 
     try {
         ssh.connect(host, port)
@@ -545,6 +554,47 @@ private fun shellQuote(value: String): String {
     return "'" + value.replace("'", "'\"'\"'") + "'"
 }
 
+private fun createRemoteDeployDirectory(client: DeploySSHClient): String {
+    val result = client.execResult("umask 077; mktemp -d /tmp/csqtt-deploy.XXXXXXXX", 10000L)
+    val path = result.output.trim()
+    require(result.exitStatus == 0 && Regex("^/tmp/csqtt-deploy\\.[A-Za-z0-9]{8}$").matches(path)) {
+        "Не удалось создать закрытый каталог загрузки на VPS"
+    }
+    return path
+}
+
+private fun verifiedDeployCommand(client: DeploySSHClient, directory: String, files: Map<String, File>, command: String): String {
+    val checks = files.map { (name, file) ->
+        val sha = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val length = input.read(buffer)
+                if (length < 0) break
+                sha.update(buffer, 0, length)
+            }
+        }
+        sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) } + "  " + name
+    }.joinToString("\n")
+    val manifest = File.createTempFile("csqtt-checks-", ".sha256", files.values.first().parentFile)
+    try {
+        manifest.writeText(checks + "\n")
+        client.upload(manifest, "$directory/checks.sha256")
+    } finally {
+        manifest.delete()
+    }
+    val path = shellQuote(directory)
+    val regularFiles = (files.keys + "checks.sha256").joinToString(" && ") {
+        val name = shellQuote(it)
+        "test -f $name && test ! -L $name"
+    }
+    return rootCommand(
+        "test -d $path && test ! -L $path && test \"\$(stat -c %a -- $path)\" = 700 && " +
+            "owner=\"\$(stat -c %u -- $path)\" && { test \"\$owner\" = 0 || test \"\$owner\" = \"\${SUDO_UID:-0}\"; } && " +
+            "cd $path && $regularFiles && sha256sum -c --status checks.sha256 && $command",
+    )
+}
+
 private fun systemdEnvironmentValue(value: String): String = buildString {
     append('"')
     value.forEach { ch ->
@@ -593,21 +643,23 @@ internal suspend fun performDeploy(
     keyPassphrase: String = "",
     certificate: String = "",
     installInDocker: Boolean = false,
+    expectedHostKey: String = "",
 ): Boolean = withContext(Dispatchers.IO) {
     var ssh: SshjClient? = null
     var tempDir: File? = null
+    var cleanupRemote: (() -> Unit)? = null
     try {
         TunnelManager.beginDeployLog("Начало установки на $host:$port")
         onProgress(0.02f, "Подключение...")
 
         TunnelManager.addDeployInfoLog("SSH/SFTP используют текущий системный маршрут")
         TunnelManager.addDeployInfoLog("Подключение к VPS по SSH")
-        val initialSsh = createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase)
+        val initialSsh = createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase, expectedHostKey)
         ssh = initialSsh
         DeployManager.activeSession = initialSsh
         val sshClient = DeploySSHClient(initialSsh, sudoPass) { stage ->
             TunnelManager.addDeployInfoLog("Повторное SSH-подключение: $stage")
-            createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase).also {
+            createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase, expectedHostKey).also {
                 ssh = it
             }
         }
@@ -663,14 +715,16 @@ internal suspend fun performDeploy(
         TunnelManager.addDeploySuccessLog("Файлы установки подготовлены")
 
         onProgress(0.06f, "Подготовка сервера...")
-        sshClient.upload(scriptFile, "/tmp/deploy.sh")
+        val remoteDirectory = createRemoteDeployDirectory(sshClient)
+        cleanupRemote = { sshClient.execResult(rootCommand("rm -rf -- ${shellQuote(remoteDirectory)}"), 10000L); Unit }
+        sshClient.upload(scriptFile, "$remoteDirectory/deploy.sh")
 
         TunnelManager.addDeployInfoLog("Остановка старого CSQTT и очистка runtime с сохранением SQLite")
         val deployEnvironment =
-            "env CSQTT_PEER_PORT=$peerPort CSQTT_SSH_PORT=$port CSQTT_WEB_PORT=$webPort " +
+            "env CSQTT_UPLOAD_DIR=${shellQuote(remoteDirectory)} CSQTT_PEER_PORT=$peerPort CSQTT_SSH_PORT=$port CSQTT_WEB_PORT=$webPort " +
                 "CSQTT_DEPLOY_MODE=${deployMode(installInDocker)}"
         val prepareResult = sshClient.execResult(
-            rootCommand("$deployEnvironment bash /tmp/deploy.sh prepare"),
+            verifiedDeployCommand(sshClient, remoteDirectory, mapOf("deploy.sh" to scriptFile), "$deployEnvironment bash ./deploy.sh prepare"),
             timeout = CMD_TIMEOUT,
         )
         if (!isSuccessfulPrepareResult(prepareResult.exitStatus, prepareResult.output)) {
@@ -685,14 +739,19 @@ internal suspend fun performDeploy(
         }
 
         onProgress(0.14f, "Загрузка нового сервера...")
-        sshClient.upload(serverFile, "/tmp/.csqtt-upload-server")
-        sshClient.upload(environmentFile, "/tmp/.csqtt-upload-web.env")
-        sshClient.upload(overridesFile, "/tmp/.csqtt-upload-overrides.json")
+        sshClient.upload(serverFile, "$remoteDirectory/server")
+        sshClient.upload(environmentFile, "$remoteDirectory/web.env")
+        sshClient.upload(overridesFile, "$remoteDirectory/overrides.json")
 
         onProgress(0.18f, "Установка нового сервера...")
         TunnelManager.addDeployInfoLog("Запуск установщика на VPS")
         val deployResult = sshClient.execResult(
-            rootCommand("$deployEnvironment bash /tmp/deploy.sh install"),
+            verifiedDeployCommand(
+                sshClient,
+                remoteDirectory,
+                mapOf("deploy.sh" to scriptFile, "server" to serverFile, "web.env" to environmentFile, "overrides.json" to overridesFile),
+                "$deployEnvironment bash ./deploy.sh install",
+            ),
             timeout = CMD_TIMEOUT
         )
         val output = deployResult.output
@@ -732,6 +791,7 @@ internal suspend fun performDeploy(
         DeployManager.stopDeploy(friendly)
         return@withContext false
     } finally {
+        runCatching { cleanupRemote?.invoke() }
         try { ssh?.disconnect() } catch (_: Exception) {}
         DeployManager.activeSession = null
         runCatching { tempDir?.deleteRecursively() }
@@ -746,19 +806,38 @@ internal suspend fun performUninstall(
     privateKey: String = "",
     keyPassphrase: String = "",
     certificate: String = "",
+    expectedHostKey: String = "",
 ): Boolean = withContext(Dispatchers.IO) {
     var ssh: SshjClient? = null
+    var cleanupRemote: (() -> Unit)? = null
+    var uninstallScript: File? = null
     try {
         TunnelManager.beginDeployLog("Начало удаления с $host:$port")
         onProgress(0.05f, "Подключение...")
         TunnelManager.addDeployInfoLog("SSH/SFTP используют текущий системный маршрут")
         TunnelManager.addDeployInfoLog("Подключение к VPS по SSH")
-        ssh = createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase)
+        ssh = createSSHClient(context, host, user, pass, port, privateKey, keyPassphrase, expectedHostKey)
         DeployManager.activeSession = ssh
         val sshClient = DeploySSHClient(ssh, sudoPass)
         TunnelManager.addDeploySuccessLog("SSH-соединение установлено")
 
-        onProgress(0.15f, "Остановка сервиса...")
+        onProgress(0.15f, "Удаление через deploy.sh...")
+        TunnelManager.addDeployInfoLog("Запуск серверного удаления")
+        val remoteDirectory = createRemoteDeployDirectory(sshClient)
+        cleanupRemote = { sshClient.execResult(rootCommand("rm -rf -- ${shellQuote(remoteDirectory)}"), 10000L); Unit }
+        val scriptFile = File.createTempFile("csqtt-uninstall-", ".sh", context.cacheDir)
+        uninstallScript = scriptFile
+        context.assets.open("deploy.sh").use { input -> scriptFile.outputStream().use { input.copyTo(it) } }
+        sshClient.upload(scriptFile, "$remoteDirectory/deploy.sh")
+        val uninstallResult = sshClient.execResult(
+            verifiedDeployCommand(
+                sshClient, remoteDirectory, mapOf("deploy.sh" to scriptFile),
+                "env CSQTT_UPLOAD_DIR=${shellQuote(remoteDirectory)} CSQTT_PEER_PORT=$peerPort CSQTT_SSH_PORT=$port bash ./deploy.sh uninstall",
+            ), timeout = 30000L,
+        )
+        require(uninstallResult.exitStatus == 0) { "Не удалось выполнить проверенный uninstall" }
+
+        onProgress(0.30f, "Очистка старых служб...")
         TunnelManager.addDeployInfoLog("Остановка CSQTT")
         sshClient.exec(
             rootCommand(
@@ -774,10 +853,6 @@ internal suspend fun performUninstall(
             ),
             timeout = 15000L
         )
-
-        onProgress(0.30f, "Удаление через deploy.sh...")
-        TunnelManager.addDeployInfoLog("Запуск серверного удаления")
-        sshClient.exec(rootCommand("[ -f /tmp/deploy.sh ] && env CSQTT_PEER_PORT=$peerPort CSQTT_SSH_PORT=$port bash /tmp/deploy.sh uninstall 2>/dev/null || true"), timeout = 30000L)
 
         onProgress(0.45f, "Удаление бинарника...")
         TunnelManager.addDeployInfoLog("Удаление серверного бинарника")
@@ -835,6 +910,8 @@ internal suspend fun performUninstall(
         DeployManager.stopDeploy(friendly)
         return@withContext false
     } finally {
+        runCatching { cleanupRemote?.invoke() }
+        uninstallScript?.delete()
         try { ssh?.disconnect() } catch (_: Exception) {}
         DeployManager.activeSession = null
     }
