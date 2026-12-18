@@ -12,6 +12,8 @@ declare -A openwrt_arch=(
     [x86_64-unknown-linux-musl]=x86_64
     [aarch64-unknown-linux-musl]=aarch64_generic
     [armv7-unknown-linux-musleabihf]=arm_cortex-a7_neon-vfpv4
+    [mips-unknown-linux-musl]=mips_24kc
+    [mipsel-unknown-linux-musl]=mipsel_24kc
 )
 
 if [[ $# -eq 0 ]]; then
@@ -35,7 +37,14 @@ for target in "${targets[@]}"; do
         echo "unsupported target: $target" >&2
         exit 2
     }
-    cargo +1.97.1 zigbuild \
+    toolchain=${RUST_TOOLCHAIN:-+1.97.1}
+    extra_flags=()
+    if [[ "$target" == mips-* || "$target" == mipsel-* ]]; then
+        toolchain=${RUST_MIPS_TOOLCHAIN:-+nightly}
+        extra_flags=(-Z "build-std=std,panic_abort")
+    fi
+    cargo "$toolchain" zigbuild \
+        "${extra_flags[@]}" \
         --manifest-path "$repo_dir/rust-client/Cargo.toml" \
         --release --locked --target "$target"
     "$repo_dir/openwrt/package.sh" \

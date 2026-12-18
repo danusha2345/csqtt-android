@@ -1,0 +1,117 @@
+#!/bin/sh
+# shellcheck shell=sh disable=SC3043
+
+CONFIG_FILE=${CSQTT_ENTWARE_CONF:-/opt/etc/csqtt.conf}
+BIN=${CSQTT_ENTWARE_BIN:-/opt/bin/csqtt-client}
+RUNTIME_DIR=${CSQTT_ENTWARE_RUN:-/opt/var/run/csqtt}
+PID_FILE="$RUNTIME_DIR/csqtt.pid"
+CREDENTIALS_FILE="$RUNTIME_DIR/credentials.json"
+LOG_FILE="$RUNTIME_DIR/csqtt.log"
+TUN_HOOK=${CSQTT_ENTWARE_TUN_HOOK:-/opt/libexec/csqtt-tun}
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e ':a' -e 'N' -e '$!ba' -e 's/\n/\\n/g' -e 's/\r/\\r/g' -e 's/\t/\\t/g'
+}
+
+write_credentials_json() {
+	local out_file="$1"
+	local password="$2"
+	local vk_hashes="$3"
+	local socks5_password="$4"
+	umask 077
+	mkdir -p "$(dirname "$out_file")"
+	{
+		printf '{"password":"%s","vk":"%s"' "$(json_escape "$password")" "$(json_escape "$vk_hashes")"
+		if [ -n "$socks5_password" ]; then
+			printf ',"socks5_password":"%s"' "$(json_escape "$socks5_password")"
+		fi
+		printf '}\n'
+	} >"$out_file"
+}
+
+is_running() {
+	[ -f "$PID_FILE" ] || return 1
+	pid=$(cat "$PID_FILE" 2>/dev/null || true)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start_service() {
+	if is_running; then
+		echo "csqtt already running (pid $(cat "$PID_FILE"))"
+		return 0
+	fi
+	[ -f "$CONFIG_FILE" ] || { echo "Missing $CONFIG_FILE" >&2; return 1; }
+	# shellcheck source=/dev/null
+	. "$CONFIG_FILE"
+
+	[ "${ENABLED:-0}" = "1" ] || { echo "csqtt disabled in $CONFIG_FILE (set ENABLED=1)"; return 0; }
+	[ -x "$BIN" ] || { echo "Missing executable $BIN" >&2; return 1; }
+	[ -n "${PEER:-}" ] || { echo "PEER is required in $CONFIG_FILE" >&2; return 1; }
+	[ -n "${PASSWORD:-}" ] || { echo "PASSWORD is required in $CONFIG_FILE" >&2; return 1; }
+	[ -n "${VK_HASHES:-}" ] || { echo "VK_HASHES is required in $CONFIG_FILE" >&2; return 1; }
+
+	mode="${MODE:-socks5}"
+	[ "$mode" = "tun" ] || [ "$mode" = "socks5" ] || { echo "MODE must be tun or socks5" >&2; return 1; }
+
+	write_credentials_json "$CREDENTIALS_FILE" "$PASSWORD" "$VK_HASHES" "${SOCKS5_PASSWORD:-}" || return 1
+
+	set -- "$BIN" \
+		--peer "$PEER" \
+		--credentials-file "$CREDENTIALS_FILE" \
+		--device-id "${DEVICE_ID:-keenetic-entware}" \
+		--workers "${WORKERS:-18}" \
+		--obfs "${OBFS:-audio}" \
+		--turn-transport "${TURN_TRANSPORT:-udp}"
+
+	[ -n "${TURN_HOST:-}" ] && set -- "$@" --turn "$TURN_HOST"
+	[ -n "${TURN_PORT:-}" ] && set -- "$@" --port "$TURN_PORT"
+
+	if [ "$mode" = "tun" ]; then
+		set -- "$@" --tun-device "${TUN_DEVICE:-csqtt0}" --tun-config-hook "$TUN_HOOK" --tun-peer-check
+	else
+		set -- "$@" --socks5 "${SOCKS5_LISTEN:-127.0.0.1:1080}"
+		if [ -n "${SOCKS5_PASSWORD:-}" ]; then
+			set -- "$@" --socks5-auth
+		fi
+	fi
+
+	"$@" >>"$LOG_FILE" 2>&1 &
+	echo $! >"$PID_FILE"
+	echo "csqtt started (pid $(cat "$PID_FILE"))"
+}
+
+stop_service() {
+	if is_running; then
+		pid=$(cat "$PID_FILE")
+		kill "$pid" 2>/dev/null || true
+		i=0
+		while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+			sleep 1
+			i=$((i + 1))
+		done
+		kill -9 "$pid" 2>/dev/null || true
+	fi
+	[ -x "$TUN_HOOK" ] && "$TUN_HOOK" down 2>/dev/null || true
+	rm -f "$PID_FILE" "$CREDENTIALS_FILE"
+	echo "csqtt stopped"
+}
+
+case "${1:-}" in
+	start) start_service ;;
+	stop) stop_service ;;
+	restart) stop_service; start_service ;;
+	status)
+		if is_running; then
+			echo "csqtt running (pid $(cat "$PID_FILE"))"
+		else
+			echo "csqtt stopped"
+			exit 3
+		fi
+		;;
+	*)
+		if [ "${CSQTT_ENTWARE_SOURCE_ONLY:-0}" != "1" ]; then
+			echo "Usage: $0 {start|stop|restart|status}" >&2
+			exit 2
+		fi
+		;;
+esac

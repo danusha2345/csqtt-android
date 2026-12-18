@@ -1,0 +1,28 @@
+#!/bin/sh
+# shellcheck shell=sh
+
+CONFIG_FILE=${CSQTT_ENTWARE_CONF:-/opt/etc/csqtt.conf}
+# shellcheck source=/dev/null
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+device="${CSQTT_TUN_DEVICE:-${TUN_DEVICE:-csqtt0}}"
+mtu="${TUN_MTU:-1300}"
+
+case "${1:-}" in
+	up)
+		[ -n "${CSQTT_TUN_IP:-}" ] || { echo "empty CSQTT_TUN_IP" >&2; exit 1; }
+		ip link set dev "$device" mtu "$mtu" up || exit 1
+		ip -4 address replace "$CSQTT_TUN_IP/32" dev "$device" || exit 1
+		;;
+	down)
+		ip -4 address flush dev "$device" 2>/dev/null || true
+		ip link set dev "$device" down 2>/dev/null || true
+		;;
+	check)
+		ip link show dev "$device" >/dev/null 2>&1
+		;;
+	*)
+		echo "Usage: $0 {up|down|check}" >&2
+		exit 2
+		;;
+esac
