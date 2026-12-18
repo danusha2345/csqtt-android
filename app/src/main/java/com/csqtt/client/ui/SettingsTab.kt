@@ -54,8 +54,14 @@ import com.csqtt.client.ui.dialogs.HashesDialog
 import com.csqtt.client.ui.dialogs.SecretsDialog
 import com.csqtt.client.ui.dialogs.VkTokenRevokeDialog
 import com.csqtt.client.ui.tunnel.WorkersInfoDialog
+import com.csqtt.client.ui.utils.formatCsqttLink
 import com.csqtt.client.ui.utils.parseCsqttLink
 import com.csqtt.client.ui.utils.stripVkUrlStatic
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.PersistableBundle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -719,6 +725,40 @@ internal fun SettingsTabContent(
                         onRevokeToken = { showVkRevokeDialog = true },
                         authorizationRequiredError = hashesRequiredError && autoHashMode,
                     )
+                    val exportPort = peerPortInput.toIntOrNull()?.takeIf { it in 1..65535 }
+                        ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT
+                    val exportHashes = listOf(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6)
+                    val shareableLink = remember(
+                        peerInput,
+                        exportPort,
+                        tunnelAuthSettings.connectionPassword,
+                        exportHashes,
+                    ) {
+                        formatCsqttLink(
+                            host = peerInput,
+                            port = exportPort,
+                            password = tunnelAuthSettings.connectionPassword,
+                            hashes = exportHashes,
+                        )
+                    }
+                    if (shareableLink != null) {
+                        TextButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                val clip = ClipData.newPlainText("CSQTT link", shareableLink)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    clip.description.extras = PersistableBundle().apply {
+                                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                    }
+                                }
+                                clipboard?.setPrimaryClip(clip)
+                                context.showRaisedToast("Ссылка csqtt:// скопирована", Toast.LENGTH_SHORT)
+                            },
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Text("Скопировать ссылку csqtt://")
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(4.dp))

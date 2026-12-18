@@ -90,6 +90,36 @@ pub fn resolve_turn_endpoints(
     override_port: Option<&str>,
     mode: TurnTransportMode,
 ) -> Result<Vec<TurnEndpoint>> {
+    if let Some(raw_override) = override_host.map(str::trim).filter(|s| !s.is_empty())
+        && IpAddr::from_str(raw_override).is_err()
+        && (raw_override.contains(',')
+            || raw_override.to_ascii_lowercase().starts_with("turn:")
+            || raw_override.to_ascii_lowercase().starts_with("turns:")
+            || raw_override.contains(':'))
+    {
+        let mut endpoints = Vec::new();
+        for item in raw_override.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            endpoints.extend(resolve_single_turn_endpoint(
+                item,
+                None,
+                override_port,
+                mode,
+            )?);
+        }
+        if endpoints.is_empty() {
+            bail!("TURN override list is empty");
+        }
+        return Ok(endpoints);
+    }
+    resolve_single_turn_endpoint(value, override_host, override_port, mode)
+}
+
+fn resolve_single_turn_endpoint(
+    value: &str,
+    override_host: Option<&str>,
+    override_port: Option<&str>,
+    mode: TurnTransportMode,
+) -> Result<Vec<TurnEndpoint>> {
     let (scheme, authority, uri_transport) = parse_turn_uri(value)?;
     let (original_host, original_port) = parse_authority(authority, scheme)?;
     let host = override_host
@@ -296,5 +326,32 @@ mod tests {
         .unwrap();
         assert_eq!(candidates[0].transport, TurnWireTransport::Tcp);
         assert_eq!(candidates[0].socket_authority(), "override.example:19302");
+    }
+
+    #[test]
+    fn custom_turn_override_supports_uri_list_and_preserves_bare_ipv6() {
+        let multi = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("turn:a.example:3478, turns:b.example:5349"),
+            None,
+            TurnTransportMode::TcpTls,
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].socket_authority(), "a.example:3478");
+        assert_eq!(multi[0].transport, TurnWireTransport::Tcp);
+        assert_eq!(multi[1].socket_authority(), "b.example:5349");
+        assert_eq!(multi[1].transport, TurnWireTransport::Tls);
+
+        let ipv6 = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("2001:db8::1"),
+            Some("4000"),
+            TurnTransportMode::Udp,
+        )
+        .unwrap();
+        assert_eq!(ipv6.len(), 1);
+        assert_eq!(ipv6[0].socket_authority(), "[2001:db8::1]:4000");
+        assert_eq!(ipv6[0].transport, TurnWireTransport::Udp);
     }
 }
