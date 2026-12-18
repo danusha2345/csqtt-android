@@ -7,7 +7,7 @@ set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 export TERM="${TERM:-xterm}"
 
-readonly SCRIPT_VERSION="2.1.17"
+readonly SCRIPT_VERSION="2.1.18"
 readonly LOG_FILE="/var/log/csqtt-install.log"
 readonly PEER_PORT="${CSQTT_PEER_PORT:-46010}"
 readonly SSH_PORT="${CSQTT_SSH_PORT:-22}"

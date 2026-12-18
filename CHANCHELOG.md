@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [2.1.18] — 2026-12-18
+
+- Android: расширено количество профилей конфигурации с 4 до 10 (`0..9`) для режимов владельца и участника (issue #7).
+- Android и Rust-клиент: добавлена опция бинда SOCKS5 на `0.0.0.0` (для доступа из LAN) с обязательной проверкой `--socks5-auth` (issue #6).
+- Android: добавлены алиасы `csqtt://add?v=2&...` и `csqtt://server?v=2&...` + кнопка «Скопировать ссылку `csqtt://`» в режиме владельца с пометкой `EXTRA_IS_SENSITIVE` (issue #8).
+- Android: добавлен Broadcast API (`com.csqtt.client.ACTION_START`, `ACTION_STOP`, `ACTION_TOGGLE`, extra `profile`) для Tasker / MacroDroid.
+- Rust-клиент: поддержка списка кастомных TURN/TURNS URI через запятую в `--turn` с сохранением обратной совместимости для голого IPv6.
+- Роутеры: добавлен комплект установки для Entware / KeeneticOS (`entware/`) и поддержка целей `mips-unknown-linux-musl` / `mipsel-unknown-linux-musl` в `scripts/build_openwrt.sh` (issues #4, #5).
+- Сетевой протокол и сервер не изменены; обновление сервера не требуется.
+
 ## [OpenWrt 2.1.17-2] — 2026-10-10
 
 - OpenWrt: `route_mode='exclude'` (по умолчанию) пускает весь LAN в туннель,

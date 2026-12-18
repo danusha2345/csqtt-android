@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "csqtt-client"
-version = "2.1.17"
+version = "2.1.18"
 dependencies = [
  "aes",
  "anyhow",
