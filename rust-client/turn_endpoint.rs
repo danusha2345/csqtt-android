@@ -98,7 +98,11 @@ pub fn resolve_turn_endpoints(
             || raw_override.contains(':'))
     {
         let mut endpoints = Vec::new();
-        for item in raw_override.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for item in raw_override
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             endpoints.extend(resolve_single_turn_endpoint(
                 item,
                 None,
