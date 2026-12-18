@@ -16,7 +16,10 @@ fun parseCsqttLink(raw: String): CsqttLink? {
     if (!trimmed.startsWith("csqtt://", ignoreCase = true)) return null
     val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
     if (!uri.scheme.equals("csqtt", ignoreCase = true) || uri.rawFragment != null) return null
-    if (uri.host.equals("connect", ignoreCase = true)) {
+    if (uri.host.equals("connect", ignoreCase = true) ||
+        uri.host.equals("add", ignoreCase = true) ||
+        uri.host.equals("server", ignoreCase = true)
+    ) {
         return parseCsqttV2(uri)
     }
     val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
@@ -29,6 +32,39 @@ fun parseCsqttLink(raw: String): CsqttLink? {
 fun CsqttLink.peerAddress(): String {
     val formattedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
     return "$formattedHost:$port"
+}
+
+fun formatCsqttLink(
+    host: String,
+    port: Int,
+    password: String,
+    hashes: List<String> = emptyList(),
+    webPort: Int = com.csqtt.client.CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT,
+): String? {
+    val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+    val cleanPassword = password.trim()
+    if (cleanHost.isEmpty() || cleanHost.any(Char::isWhitespace)) return null
+    if (port !in 1..65535) return null
+    if (cleanPassword.isEmpty() || cleanPassword.any(Char::isWhitespace)) return null
+    val normalizedHashes = hashes
+        .map(::stripVkUrlStatic)
+        .filter { it.length >= 16 && it.none(Char::isWhitespace) }
+        .distinct()
+        .take(6)
+    val enc = { value: String -> java.net.URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20") }
+    val params = mutableListOf(
+        "v=2",
+        "host=${enc(cleanHost)}",
+        "peer=$port",
+        "password=${enc(cleanPassword)}",
+    )
+    if (webPort in 1..65535 && webPort != com.csqtt.client.CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT) {
+        params += "web=$webPort"
+    }
+    if (normalizedHashes.isNotEmpty()) {
+        params += "hashes=${normalizedHashes.joinToString("+") { enc(it) }}"
+    }
+    return "csqtt://connect?${params.joinToString("&")}"
 }
 
 private fun parseCsqttV2(uri: java.net.URI): CsqttLink? {

@@ -22,10 +22,22 @@ internal object LocalSocks5Credentials {
 internal fun requiresVpnPermission(mode: String): Boolean =
     mode != CsqttConstants.Proxy.MODE_SOCKS5
 
-internal fun proxyRuntimeArgs(mode: String, port: Int): List<String> =
+internal fun normalizeProxyHost(host: String?): String =
+    if (host == CsqttConstants.Proxy.BIND_ALL_INTERFACES) {
+        CsqttConstants.Proxy.BIND_ALL_INTERFACES
+    } else {
+        CsqttConstants.Proxy.BIND_LOCALHOST
+    }
+
+internal fun proxyRuntimeArgs(
+    mode: String,
+    port: Int,
+    host: String = CsqttConstants.Proxy.BIND_LOCALHOST,
+): List<String> =
     if (mode == CsqttConstants.Proxy.MODE_SOCKS5) {
         require(port in 1..65535)
-        listOf("-socks5", "127.0.0.1:$port", "--socks5-auth")
+        val bindHost = normalizeProxyHost(host)
+        listOf("-socks5", "$bindHost:$port", "--socks5-auth")
     } else {
         listOf("-tun-uds", "csqtt_tun_uds")
     }

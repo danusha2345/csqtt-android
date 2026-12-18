@@ -17,7 +17,7 @@ object CsqttConstants {
 
     object Profiles {
         const val MIN_INDEX = 0
-        const val MAX_INDEX = 3
+        const val MAX_INDEX = 9
     }
 
     object Network {
@@ -102,6 +102,8 @@ object CsqttConstants {
         const val MODE_VPN = "vpn"
         const val MODE_SOCKS5 = "socks5"
         const val DEFAULT_SOCKS5_PORT = 1080
+        const val BIND_LOCALHOST = "127.0.0.1"
+        const val BIND_ALL_INTERFACES = "0.0.0.0"
     }
 
     object Notifications {
@@ -114,6 +116,13 @@ object CsqttConstants {
 
     object Widget {
         const val ACTION_TOGGLE = "com.csqtt.client.ACTION_WIDGET_TOGGLE"
+    }
+
+    object Automation {
+        const val ACTION_START = "com.csqtt.client.ACTION_START"
+        const val ACTION_STOP = "com.csqtt.client.ACTION_STOP"
+        const val ACTION_TOGGLE = "com.csqtt.client.ACTION_TOGGLE"
+        const val EXTRA_PROFILE = "profile"
     }
 
     object Captcha {

@@ -90,8 +90,8 @@ pub async fn start(
     cancel: CancellationToken,
 ) -> Result<(SocketAddr, JoinHandle<()>)> {
     let requested: SocketAddr = bind.parse().context("invalid SOCKS5 bind address")?;
-    if !requested.ip().is_loopback() {
-        bail!("SOCKS5 listener must use a loopback address");
+    if !requested.ip().is_loopback() && password.is_none() {
+        bail!("non-loopback SOCKS5 listener requires --socks5-auth");
     }
     let listener = TcpListener::bind(requested)
         .await
@@ -475,6 +475,59 @@ mod tests {
         client.read_exact(&mut body).await.unwrap();
         assert_eq!(&body, b"world");
 
+        cancel.cancel();
+        dispatcher.shutdown().await;
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn non_loopback_socks5_requires_auth() {
+        let pool = PacketPool::new(8);
+        let cancel = CancellationToken::new();
+        let (dispatcher, _) = Dispatcher::start(
+            "127.0.0.1:0",
+            None,
+            pool.clone(),
+            Arc::new(Stats::default()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let err = start("0.0.0.0:0", None, dispatcher.clone(), pool, cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("--socks5-auth"),
+            "unexpected error: {err}"
+        );
+        cancel.cancel();
+        dispatcher.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn non_loopback_socks5_with_auth_binds_successfully() {
+        let pool = PacketPool::new(8);
+        let cancel = CancellationToken::new();
+        let (dispatcher, _) = Dispatcher::start(
+            "127.0.0.1:0",
+            None,
+            pool.clone(),
+            Arc::new(Stats::default()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let (address, task) = start(
+            "0.0.0.0:0",
+            Some(Arc::from("test-proxy-password")),
+            dispatcher.clone(),
+            pool,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(address.ip().is_unspecified());
+        assert_ne!(address.port(), 0);
         cancel.cancel();
         dispatcher.shutdown().await;
         let _ = task.await;

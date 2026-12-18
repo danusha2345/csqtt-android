@@ -133,6 +133,16 @@
         <receiver
             android:name=".VpnWidgetToggleReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".AutomationReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.csqtt.client.ACTION_START" />
+                <action android:name="com.csqtt.client.ACTION_STOP" />
+                <action android:name="com.csqtt.client.ACTION_TOGGLE" />
+            </intent-filter>
+        </receiver>
             
     </application>
 

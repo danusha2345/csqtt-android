@@ -3,6 +3,7 @@
 
 package com.csqtt.client.ui
 
+import com.csqtt.client.ui.utils.formatCsqttLink
 import com.csqtt.client.ui.utils.parseCsqttLink
 import com.csqtt.client.ui.utils.peerAddress
 import org.junit.Assert.assertEquals
@@ -83,5 +84,33 @@ class CsqttLinkTest {
                     (1..7).joinToString("+") { "abcdefghijklmnop$it" },
             ),
         )
+    }
+
+    @Test
+    fun parsesAddAndServerAliases() {
+        val addLink = parseCsqttLink("csqtt://add?v=2&host=vps.example&peer=46010&password=secret")
+        val serverLink = parseCsqttLink("csqtt://server?v=2&host=vps.example&peer=46010&password=secret")
+        requireNotNull(addLink)
+        requireNotNull(serverLink)
+        assertEquals("vps.example:46010", addLink.peerAddress())
+        assertEquals("vps.example:46010", serverLink.peerAddress())
+    }
+
+    @Test
+    fun formatsAndRoundTripsV2Link() {
+        val formatted = formatCsqttLink(
+            host = "203.0.113.7",
+            port = 46010,
+            password = "p@ss+word",
+            hashes = listOf("https://vk.com/call/join/abcdefghijklmno+p"),
+            webPort = 46099,
+        )
+        requireNotNull(formatted)
+        val parsed = parseCsqttLink(formatted)
+        requireNotNull(parsed)
+        assertEquals("203.0.113.7:46010", parsed.peerAddress())
+        assertEquals("p@ss+word", parsed.password)
+        assertEquals(listOf("abcdefghijklmno+p"), parsed.hashes)
+        assertEquals(46099, parsed.webPort)
     }
 }

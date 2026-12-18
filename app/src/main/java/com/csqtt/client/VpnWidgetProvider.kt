@@ -76,7 +76,7 @@ class VpnWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private suspend fun buildStartIntent(context: Context): Intent? {
+        internal suspend fun buildStartIntent(context: Context): Intent? {
             val store = SettingsStore(context.applicationContext)
             val source = resolveConnectionSource(store) ?: return null
 

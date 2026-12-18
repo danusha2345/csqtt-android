@@ -107,6 +107,7 @@ internal fun SettingsTabContent(
     val configSyncEnabled by settingsStore.configSyncEnabled.collectAsStateWithLifecycle(initialValue = true)
     val proxyMode by settingsStore.proxyMode.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.MODE_VPN)
     val savedProxyPort by settingsStore.proxyPort.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.DEFAULT_SOCKS5_PORT)
+    val savedProxyHost by settingsStore.proxyHost.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.BIND_LOCALHOST)
     val manualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val savedServerPeerPort by settingsStore.serverPeerPort.collectAsStateWithLifecycle(
         initialValue = CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT,
@@ -753,6 +754,16 @@ internal fun SettingsTabContent(
                     exit = fadeOut() + shrinkVertically(),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CompactDropdownSetting(
+                            title = "Адрес SOCKS5",
+                            selectedKey = savedProxyHost,
+                            options = listOf(
+                                CsqttConstants.Proxy.BIND_LOCALHOST to "127.0.0.1",
+                                CsqttConstants.Proxy.BIND_ALL_INTERFACES to "0.0.0.0",
+                            ),
+                            enabled = !tunnelRunning,
+                            onSelected = { host -> scope.launch { settingsStore.saveProxyHost(host) } },
+                        )
                         OutlinedTextField(
                             value = proxyPortInput,
                             onValueChange = { value ->
@@ -764,8 +775,13 @@ internal fun SettingsTabContent(
                             },
                             label = { Text("Локальный SOCKS5-порт") },
                             supportingText = {
+                                val portLabel = proxyPortInput.ifBlank { savedProxyPort.toString() }
                                 Text(
-                                    "Укажите 127.0.0.1:${proxyPortInput.ifBlank { savedProxyPort }} в приложении · TCP CONNECT",
+                                    if (savedProxyHost == CsqttConstants.Proxy.BIND_ALL_INTERFACES) {
+                                        "Слушает 0.0.0.0:$portLabel (доступ из LAN с логином/паролем) · TCP CONNECT"
+                                    } else {
+                                        "Укажите 127.0.0.1:$portLabel в приложении · TCP CONNECT"
+                                    },
                                 )
                             },
                             singleLine = true,

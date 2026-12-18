@@ -359,7 +359,7 @@ object TunnelManager {
                                 updateProcessLog(
                                     identity,
                                     "socks5_ready",
-                                    "[SOCKS5] Прокси готов на 127.0.0.1:${currentParams?.proxyPort}",
+                                    "[SOCKS5] Прокси готов на ${normalizeProxyHost(currentParams?.proxyHost)}:${currentParams?.proxyPort}",
                                     22,
                                     false,
                                     LogLevel.OK,
@@ -918,7 +918,7 @@ object TunnelManager {
             "-n", totalWorkers.toString(),
             "-listen", "${CsqttConstants.Network.LOCAL_LISTEN_HOST}:${params.port}",
         )
-        cmd.addAll(proxyRuntimeArgs(params.proxyMode, params.proxyPort))
+        cmd.addAll(proxyRuntimeArgs(params.proxyMode, params.proxyPort, params.proxyHost))
         cmd.add("--credentials-stdin")
         cmd.add("-vk-hash-mode")
         cmd.add(params.vkHashMode)
@@ -1731,4 +1731,5 @@ data class TunnelParams(
     val vkAccessToken: String = "",
     val proxyMode: String = CsqttConstants.Proxy.MODE_VPN,
     val proxyPort: Int = CsqttConstants.Proxy.DEFAULT_SOCKS5_PORT,
+    val proxyHost: String = CsqttConstants.Proxy.BIND_LOCALHOST,
 )

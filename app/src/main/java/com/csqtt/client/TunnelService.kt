@@ -259,6 +259,7 @@ class TunnelService : Service() {
                             vkAccessToken = resolvedHashes.accessToken,
                             proxyMode = store.proxyMode.first(),
                             proxyPort = store.proxyPort.first(),
+                            proxyHost = store.proxyHost.first(),
                         )
                         launch(Dispatchers.Main) {
                             startTunnel(params)
@@ -432,6 +433,7 @@ class TunnelService : Service() {
                     vkAccessToken = restoredHashes?.accessToken.orEmpty(),
                     proxyMode = store.proxyMode.first(),
                     proxyPort = store.proxyPort.first(),
+                    proxyHost = store.proxyHost.first(),
                 )
                 if (
                     params.peer.isNotEmpty() &&

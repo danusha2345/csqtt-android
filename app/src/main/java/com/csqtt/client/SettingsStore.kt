@@ -377,6 +377,10 @@ class SettingsStore(context: Context) {
             .takeIf { it in 1..65535 }
             ?: CsqttConstants.Proxy.DEFAULT_SOCKS5_PORT
     }
+    val proxyHost: Flow<String> = dataStore.data.map { prefs ->
+        val profile = prefs[ACTIVE_PROFILE] ?: 0
+        normalizeProxyHost(prefs[getProfileKey(PROXY_HOST, profile)])
+    }
 
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
@@ -711,6 +715,14 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs ->
             val profile = prefs[ACTIVE_PROFILE] ?: 0
             prefs[getProfileKey(PROXY_PORT, profile)] = port
+        }
+    }
+
+    suspend fun saveProxyHost(host: String) {
+        val normalized = normalizeProxyHost(host)
+        dataStore.edit { prefs ->
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            prefs[getProfileKey(PROXY_HOST, profile)] = normalized
         }
     }
 
