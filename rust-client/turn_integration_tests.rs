@@ -257,6 +257,21 @@ async fn recv_datagram(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     (buffer[..length].to_vec(), source)
 }
 
+async fn recv_non_keepalive_datagram(socket: &UdpSocket, channel: u16) -> (Vec<u8>, SocketAddr) {
+    const MAX_KEEPALIVES: usize = 16;
+    let expected_prefix = channel.to_be_bytes();
+    for _ in 0..MAX_KEEPALIVES {
+        let (wire, addr) = recv_datagram(socket).await;
+        if wire.len() == 4 && wire[0..2] == expected_prefix && wire[2..4] == [0, 0] {
+            continue;
+        }
+        return (wire, addr);
+    }
+    panic!(
+        "received more than {MAX_KEEPALIVES} consecutive keepalive datagrams on channel {channel:#x}"
+    );
+}
+
 async fn recv_stream_message(stream: &mut TcpStream) -> Vec<u8> {
     let mut header = [0u8; 20];
     tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut header))
@@ -497,7 +512,8 @@ async fn authenticated_flow_survives_pool_deficit_and_keeps_channel_data_zero_co
                 .await
                 .unwrap();
 
-            let (refresh_wire, refresh_client) = recv_datagram(&server).await;
+            let (refresh_wire, refresh_client) =
+                recv_non_keepalive_datagram(&server, channel).await;
             assert_eq!(refresh_client, client);
             let refresh = assert_authenticated_request(&refresh_wire, REFRESH_REQUEST);
             assert_eq!(attribute_u32(&refresh, ATTR_LIFETIME), 0);
@@ -606,7 +622,8 @@ async fn data_batches_preserve_channel_order_and_release_idle_pool_leases() {
                 assert_eq!(wire, channel_data(channel, payload));
             }
 
-            let (refresh_wire, refresh_client) = recv_datagram(&server).await;
+            let (refresh_wire, refresh_client) =
+                recv_non_keepalive_datagram(&server, channel).await;
             assert_eq!(refresh_client, client);
             let refresh = assert_authenticated_request(&refresh_wire, REFRESH_REQUEST);
             assert_eq!(attribute_u32(&refresh, ATTR_LIFETIME), 0);

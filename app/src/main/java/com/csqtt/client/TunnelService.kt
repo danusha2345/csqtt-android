@@ -328,7 +328,7 @@ class TunnelService : Service() {
                 if (!TunnelManager.running.value) {
                     stopTunnel()
                 } else {
-                    updateNotification("Туннель активен")
+                    updateNotification(buildTunnelNotificationText())
                 }
             }
             "RESTORE_NOTIFICATION" -> {
@@ -582,7 +582,9 @@ class TunnelService : Service() {
             serviceScope.launch { reconcileWifiAutoPause() }
             return
         }
-        updateNotification("Подключение...")
+        updateNotification(
+            buildTunnelNotificationStatusText(TunnelDisplayState.CONNECTING, TunnelManager.stats.value),
+        )
         acquireWakeLock()
         acquireWifiLock()
 
@@ -1065,7 +1067,9 @@ class TunnelService : Service() {
         TunnelManager.pauseForWifi()
         releaseWakeLock()
         releaseWifiLock()
-        updateNotification("Ожидание. Автопауза при Wi-Fi")
+        updateNotification(
+            buildTunnelNotificationStatusText(TunnelDisplayState.AUTO_PAUSED_WIFI, TunnelManager.stats.value),
+        )
         startWifiAutoPauseWatch()
     }
 
@@ -1082,7 +1086,9 @@ class TunnelService : Service() {
             false,
             LogLevel.NET,
         )
-        updateNotification("Подключение...")
+        updateNotification(
+            buildTunnelNotificationStatusText(TunnelDisplayState.CONNECTING, TunnelManager.stats.value),
+        )
         if (!restoreTunnel()) stopTunnel()
     }
 
@@ -1244,14 +1250,11 @@ class TunnelService : Service() {
         return buildTunnelNotificationText()
     }
 
-    private fun buildTunnelNotificationText(): String {
-        val statsText = TunnelManager.stats.value.trim()
-        return when {
-            statsText.isEmpty() -> "Туннель активен"
-            statsText == "Ожидание данных..." -> "Туннель активен"
-            else -> statsText
-        }
-    }
+    private fun buildTunnelNotificationText(): String =
+        buildTunnelNotificationStatusText(
+            TunnelManager.currentDisplayState(),
+            TunnelManager.stats.value,
+        )
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(

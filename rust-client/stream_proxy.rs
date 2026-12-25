@@ -93,6 +93,11 @@ pub async fn start(
     if !requested.ip().is_loopback() && password.is_none() {
         bail!("non-loopback SOCKS5 listener requires --socks5-auth");
     }
+    if let Some(ref value) = password
+        && !(16..=255).contains(&value.len())
+    {
+        bail!("SOCKS5 password must be between 16 and 255 bytes");
+    }
     let listener = TcpListener::bind(requested)
         .await
         .context("SOCKS5 bind failed")?;
@@ -531,5 +536,62 @@ mod tests {
         cancel.cancel();
         dispatcher.shutdown().await;
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_validates_auth_password_length() {
+        let pool = PacketPool::new(8);
+        let cancel = CancellationToken::new();
+        let (dispatcher, _) = Dispatcher::start(
+            "127.0.0.1:0",
+            None,
+            pool.clone(),
+            Arc::new(Stats::default()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        let too_short = start(
+            "127.0.0.1:0",
+            Some(Arc::from("a".repeat(15))),
+            dispatcher.clone(),
+            pool.clone(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            too_short.to_string().contains("16 and 255"),
+            "unexpected error: {too_short}"
+        );
+
+        let too_long = start(
+            "0.0.0.0:0",
+            Some(Arc::from("a".repeat(256))),
+            dispatcher.clone(),
+            pool.clone(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            too_long.to_string().contains("16 and 255"),
+            "unexpected error: {too_long}"
+        );
+
+        let (_, min_task) = start(
+            "127.0.0.1:0",
+            Some(Arc::from("a".repeat(16))),
+            dispatcher.clone(),
+            pool,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        cancel.cancel();
+        dispatcher.shutdown().await;
+        let _ = min_task.await;
     }
 }

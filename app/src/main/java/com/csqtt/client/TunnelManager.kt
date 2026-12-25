@@ -14,13 +14,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
@@ -83,6 +89,7 @@ object TunnelManager {
     private var restartJob: Job? = null
     private var panelRestartJob: Job? = null
     private var workerRecoveryJob: Job? = null
+    private var startupTimeoutJob: Job? = null
     private val transportRestartPending = AtomicBoolean(false)
     private val panelRestartPending = AtomicBoolean(false)
     // A server restart can carry a changed TUNCONF DNS while the Android VPN
@@ -94,6 +101,9 @@ object TunnelManager {
     private var crashRestartStreak = 0
     private const val WORKER_ZERO_CONFIRMATION_MS = 4_000L
     private const val STARTUP_DIAGNOSTIC_MS = 30_000L
+    private const val STARTUP_CONNECT_TIMEOUT_MS = 45_000L
+    private const val RECONNECT_TIMEOUT_MS = 90_000L
+    private const val STARTUP_TIMEOUT_POLL_MS = 1_000L
     // A process that lived shorter than this counts toward the crash-loop
     // backoff; a longer-lived run resets it.
     private const val CRASH_RESTART_STABLE_MS = 30_000L
@@ -114,8 +124,10 @@ object TunnelManager {
         val startupProgress: TunnelStartupProgress = TunnelStartupProgress(),
     ) {
         val inputLock = Any()
-        val readyWorkers = mutableSetOf<Int>()
+        val readyWorkers: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+        val configConfirmed = AtomicBoolean(false)
         val unavailableManualHashes = mutableSetOf<String>()
+        val activeCaptchaCount = java.util.concurrent.atomic.AtomicInteger(0)
     }
 
     private data class PendingLog(
@@ -141,6 +153,10 @@ object TunnelManager {
     private var lastVpnStartAttemptMs = 0L
     @Volatile
     var processStartedAtMs = 0L
+    @Volatile
+    private var connectedAtMs = 0L
+    @Volatile
+    private var unconnectedElapsedMs = 0L
     @Volatile
     private var currentParams: TunnelParams? = null
     @Volatile
@@ -170,6 +186,7 @@ object TunnelManager {
     val activeWorkers = MutableStateFlow(0)
     val autoPausedForWifi = MutableStateFlow(false)
     val vpnReady = MutableStateFlow(false)
+    val hasConnectedInSession = MutableStateFlow(false)
     val uptimeSeconds = MutableStateFlow<Long?>(null)
     private var uptimeJob: Job? = null
     
@@ -178,18 +195,62 @@ object TunnelManager {
     val cooldownActive = MutableStateFlow(false)
     private var cooldownJob: Job? = null
 
+    internal fun currentDisplayState(): TunnelDisplayState = resolveTunnelDisplayState(
+        running = running.value,
+        starting = starting.value,
+        stopping = stopping.value,
+        vpnReady = vpnReady.value,
+        activeWorkers = activeWorkers.value,
+        hasConnectedInSession = hasConnectedInSession.value,
+        autoPausedForWifi = autoPausedForWifi.value,
+        cooldownActive = cooldownActive.value,
+        pausedForNoNetwork = pausedForNoNetwork.isPaused(),
+    )
+
+    internal val displayState: StateFlow<TunnelDisplayState> = combine<Any?, TunnelDisplayState>(
+        running,
+        starting,
+        stopping,
+        vpnReady,
+        activeWorkers,
+        hasConnectedInSession,
+        autoPausedForWifi,
+        cooldownActive,
+        pausedForNoNetwork.state,
+    ) { values ->
+        resolveTunnelDisplayState(
+            running = values[0] as Boolean,
+            starting = values[1] as Boolean,
+            stopping = values[2] as Boolean,
+            vpnReady = values[3] as Boolean,
+            activeWorkers = values[4] as Int,
+            hasConnectedInSession = values[5] as Boolean,
+            autoPausedForWifi = values[6] as Boolean,
+            cooldownActive = values[7] as Boolean,
+            pausedForNoNetwork = values[8] as Boolean,
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            initialValue = currentDisplayState(),
+        )
+
     private fun startUptimeTimer() {
-        processStartedAtMs = SystemClock.elapsedRealtime()
-        uptimeSeconds.value = 0L
+        if (connectedAtMs == 0L) {
+            connectedAtMs = SystemClock.elapsedRealtime()
+        }
+        uptimeSeconds.value = (SystemClock.elapsedRealtime() - connectedAtMs) / 1000L
         uptimeJob?.cancel()
         uptimeJob = scope.launch(Dispatchers.Default) {
             while (isActive) {
-                val start = processStartedAtMs
-                val isProcessActive = running.value || process != null
-                if (start > 0L && isProcessActive) {
-                    uptimeSeconds.value = (SystemClock.elapsedRealtime() - start) / 1000L
-                } else if (!isProcessActive && !starting.value) {
+                val start = connectedAtMs
+                if (!running.value) {
                     break
+                }
+                if (start > 0L && isTunnelConnected(running.value, vpnReady.value, activeWorkers.value)) {
+                    uptimeSeconds.value = (SystemClock.elapsedRealtime() - start) / 1000L
                 }
                 delay(1000L)
             }
@@ -199,12 +260,20 @@ object TunnelManager {
     private fun stopUptimeTimer() {
         uptimeJob?.cancel()
         uptimeJob = null
-        val start = processStartedAtMs
-        if (start > 0L) {
-            uptimeSeconds.value = (SystemClock.elapsedRealtime() - start) / 1000L
-            processStartedAtMs = 0L
-        } else {
-            uptimeSeconds.value = null
+        connectedAtMs = 0L
+        processStartedAtMs = 0L
+        uptimeSeconds.value = null
+    }
+
+    private fun markSessionConnectedIfReady() {
+        if (isTunnelConnected(running.value, vpnReady.value, activeWorkers.value)) {
+            hasConnectedInSession.value = true
+            unconnectedElapsedMs = 0L
+            startupTimeoutJob?.cancel()
+            startupTimeoutJob = null
+            if (connectedAtMs == 0L) {
+                startUptimeTimer()
+            }
         }
     }
 
@@ -269,6 +338,7 @@ object TunnelManager {
 
     fun onVpnInterfaceReady() {
         vpnReady.value = true
+        markSessionConnectedIfReady()
     }
 
     fun onVpnInterfaceStopped() {
@@ -321,6 +391,7 @@ object TunnelManager {
                 }
                 if (event.active > 0) {
                     wrapAuthTimeoutCount = 0
+                    markSessionConnectedIfReady()
                     val currentConfig = config.value
                     if (!vpnReady.value && currentConfig != null && currentConfig.startsWith("TUNCONF:") &&
                         SystemClock.elapsedRealtime() - lastVpnStartAttemptMs >= VPN_START_RETRY_MS
@@ -342,7 +413,14 @@ object TunnelManager {
             is TunnelEventParser.Event.ServerRestart -> schedulePanelServerRestart(identity)
             is TunnelEventParser.Event.Ready -> {
                 identity.startupProgress.streamReady()
-                if (event.worker == 0 || identity.readyWorkers.add(event.worker)) {
+                val added = identity.readyWorkers.add(event.worker)
+                if (identity.configConfirmed.get()) {
+                    if (activeWorkers.value == 0) {
+                        activeWorkers.value = 1
+                    }
+                    markSessionConnectedIfReady()
+                }
+                if (event.worker == 0 || added) {
                     updateProcessLog(identity, "ready", "[ВОРКЕР] Поток готов ✓", 20, false, LogLevel.OK)
                 }
             }
@@ -353,9 +431,14 @@ object TunnelManager {
                     activeScope.launch(Dispatchers.Main) {
                         if (!isCurrent(identity)) return@launch
                         if (configStr.startsWith("TUNCONF:")) {
+                            identity.configConfirmed.set(true)
+                            if (identity.readyWorkers.isNotEmpty() && activeWorkers.value == 0) {
+                                activeWorkers.value = 1
+                            }
                             if (currentParams?.proxyMode == CsqttConstants.Proxy.MODE_SOCKS5) {
                                 vpnRebuildAfterPanelRestart.set(false)
                                 vpnReady.value = true
+                                markSessionConnectedIfReady()
                                 updateProcessLog(
                                     identity,
                                     "socks5_ready",
@@ -365,11 +448,16 @@ object TunnelManager {
                                     LogLevel.OK,
                                 )
                             } else {
+                                val forceRebuild = vpnRebuildAfterPanelRestart.getAndSet(false)
+                                if (forceRebuild) {
+                                    vpnReady.value = false
+                                }
                                 ensureVpnStarted(
                                     configStr,
                                     identity,
-                                    forceRebuild = vpnRebuildAfterPanelRestart.getAndSet(false),
+                                    forceRebuild = forceRebuild,
                                 )
+                                markSessionConnectedIfReady()
                             }
                         } else {
                             updateProcessLog(identity, "vpn_config_err", "Получен неизвестный формат конфига", 99, true)
@@ -437,7 +525,11 @@ object TunnelManager {
     ) {
         val params = currentParams ?: return
         val displayHash = displayVkHash(event.hash)
-        val reason = if (event.code == 951) "звонок не найден" else "код ${event.code}"
+        val reason = when (event.code) {
+            951 -> "звонок не найден"
+            960 -> "анонимный вход в звонок отключён VK (код 960)"
+            else -> "код ${event.code}"
+        }
         if (shouldReplaceUnavailableVkHash(params.vkHashMode)) {
             updateLog(
                 key = "vk_hash_auto_replace_$displayHash",
@@ -638,14 +730,13 @@ object TunnelManager {
         observersInitialized = true
         val appContext = context.applicationContext
         scope.launch {
-            running.collect { running ->
+            displayState.collect {
                 try {
-                    VpnWidgetProvider.updateAllWidgets(appContext)
                     android.service.quicksettings.TileService.requestListeningState(
                         appContext,
                         android.content.ComponentName(appContext, QuickToggleTileService::class.java)
                     )
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -849,6 +940,11 @@ object TunnelManager {
                     wrapAuthTimeoutCount = 0
                     crashRestartStreak = 0
                     processStartedAtMs = 0L
+                    connectedAtMs = 0L
+                    unconnectedElapsedMs = 0L
+                    vpnReady.value = false
+                    hasConnectedInSession.value = false
+                    uptimeSeconds.value = null
                     currentParams = params
                     strongAppContext = appContext.applicationContext
                     lastContext = WeakReference(appContext)
@@ -867,8 +963,13 @@ object TunnelManager {
 
     private fun failStartLocked(key: String, message: String) {
         updateLog(key, message, 99, true)
+        startupTimeoutJob?.cancel()
+        startupTimeoutJob = null
         lifecycleState.requestStop()
         stopUptimeTimer()
+        unconnectedElapsedMs = 0L
+        vpnReady.value = false
+        hasConnectedInSession.value = false
         running.value = false
         stopping.value = false
         activeWorkers.value = 0
@@ -1009,13 +1110,51 @@ object TunnelManager {
         callRecoveryPending.set(false)
         nativeProcessPid = processIdOf(startedProcess)
         processIdentity = identity
+        processStartedAtMs = SystemClock.elapsedRealtime()
         running.value = true
-        startUptimeTimer()
         wrapAuthTimeoutCount = 0
         activeWorkers.value = 0
         resetWorkerRecoveryState()
         startLogReader(identity)
         scheduleStartupDiagnostic(identity)
+        scheduleStartupTimeout(identity)
+    }
+
+    private fun scheduleStartupTimeout(identity: ProcessIdentity) {
+        startupTimeoutJob?.cancel()
+        startupTimeoutJob = activeScope.launch {
+            while (isActive) {
+                delay(STARTUP_TIMEOUT_POLL_MS)
+                if (!isCurrent(identity) || !running.value) {
+                    return@launch
+                }
+                if (isTunnelConnected(running.value, vpnReady.value, activeWorkers.value)) {
+                    markSessionConnectedIfReady()
+                    return@launch
+                }
+                if (
+                    identity.activeCaptchaCount.get() == 0 &&
+                    !pausedForNoNetwork.isPaused() &&
+                    !autoPausedForWifi.value
+                ) {
+                    unconnectedElapsedMs += STARTUP_TIMEOUT_POLL_MS
+                }
+                val timeoutMs = if (hasConnectedInSession.value) {
+                    RECONNECT_TIMEOUT_MS
+                } else {
+                    STARTUP_CONNECT_TIMEOUT_MS
+                }
+                if (unconnectedElapsedMs >= timeoutMs) {
+                    val timeoutSeconds = timeoutMs / 1000L
+                    val message = startupTimeoutErrorMessage(
+                        identity.startupProgress.stage(),
+                        timeoutSeconds,
+                    )
+                    handleCriticalError(message, identity)
+                    return@launch
+                }
+            }
+        }
     }
 
     private fun scheduleStartupDiagnostic(identity: ProcessIdentity) {
@@ -1446,6 +1585,9 @@ object TunnelManager {
             process = null
             processIdentity = null
             nativeProcessPid = null
+            if (currentParams?.proxyMode == CsqttConstants.Proxy.MODE_SOCKS5 || vpnRebuildAfterPanelRestart.get()) {
+                vpnReady.value = false
+            }
             stopUptimeTimer()
             resetWorkerRecoveryState()
         }
@@ -1524,6 +1666,11 @@ object TunnelManager {
         if (!preserveWifiAutoPause) autoPausedForWifi.value = false
         pausedForNoNetwork.reset()
         vpnReady.value = false
+        hasConnectedInSession.value = false
+        unconnectedElapsedMs = 0L
+        startupTimeoutJob?.cancel()
+        startupTimeoutJob = null
+        stopUptimeTimer()
         restartJob?.cancel()
         restartJob = null
         panelRestartJob?.cancel()
@@ -1578,6 +1725,7 @@ object TunnelManager {
             return
         }
         val mode = requestMode.lowercase()
+        identity.activeCaptchaCount.incrementAndGet()
 
         try {
             val token = when (mode) {
@@ -1613,6 +1761,8 @@ object TunnelManager {
                 updateProcessLog(identity, "captcha_wv_err", "[КАПЧА WBV] Ошибка — $errorMsg", 5, true)
             }
             writeCaptchaResult("error:$errorMsg", identity)
+        } finally {
+            identity.activeCaptchaCount.decrementAndGet()
         }
 
         updateProcessLog(identity, "captcha_wv_step_6", "[КАПЧА WBV] WebView уничтожен", 5, false)

@@ -3,22 +3,25 @@
 
 package com.csqtt.client
 
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 internal class NetworkPauseGate {
-    private val paused = AtomicBoolean(false)
+    private val paused = MutableStateFlow(false)
+    val state: StateFlow<Boolean> = paused.asStateFlow()
 
-    fun pause(): Boolean = paused.compareAndSet(false, true)
+    fun pause(): Boolean = paused.compareAndSet(expect = false, update = true)
 
-    fun resume(): Boolean = paused.compareAndSet(true, false)
+    fun resume(): Boolean = paused.compareAndSet(expect = true, update = false)
 
-    fun isPaused(): Boolean = paused.get()
+    fun isPaused(): Boolean = paused.value
 
     fun reset() {
-        paused.set(false)
+        paused.value = false
     }
 
     fun restore() {
-        paused.set(true)
+        paused.value = true
     }
 }

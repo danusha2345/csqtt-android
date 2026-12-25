@@ -111,12 +111,16 @@ internal fun SettingsTabContent(
     val csqttLinkMode by settingsStore.csqttLinkMode.collectAsStateWithLifecycle(initialValue = false)
     val csqttLink by settingsStore.csqttLink.collectAsStateWithLifecycle(initialValue = "")
     val configSyncEnabled by settingsStore.configSyncEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val automationEnabled by settingsStore.automationEnabled.collectAsStateWithLifecycle(initialValue = false)
     val proxyMode by settingsStore.proxyMode.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.MODE_VPN)
     val savedProxyPort by settingsStore.proxyPort.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.DEFAULT_SOCKS5_PORT)
     val savedProxyHost by settingsStore.proxyHost.collectAsStateWithLifecycle(initialValue = CsqttConstants.Proxy.BIND_LOCALHOST)
     val manualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val savedServerPeerPort by settingsStore.serverPeerPort.collectAsStateWithLifecycle(
         initialValue = CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT,
+    )
+    val savedServerWebPort by settingsStore.serverWebPort.collectAsStateWithLifecycle(
+        initialValue = CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT,
     )
 
     val activeFingerprint by settingsStore.selectedFingerprint.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_FINGERPRINT)
@@ -725,12 +729,27 @@ internal fun SettingsTabContent(
                         onRevokeToken = { showVkRevokeDialog = true },
                         authorizationRequiredError = hashesRequiredError && autoHashMode,
                     )
-                    val exportPort = peerPortInput.toIntOrNull()?.takeIf { it in 1..65535 }
-                        ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT
-                    val exportHashes = listOf(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6)
+                    val exportPort = if (manualPortsEnabled) {
+                        peerPortInput.toIntOrNull()?.takeIf { it in 1..65535 }
+                            ?: CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT
+                    } else {
+                        CsqttConstants.Network.DEFAULT_SERVER_PEER_PORT
+                    }
+                    val exportWebPort = if (manualPortsEnabled) {
+                        savedServerWebPort.takeIf { it in 1..65535 }
+                            ?: CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
+                    } else {
+                        CsqttConstants.Network.DEFAULT_SERVER_WEB_PORT
+                    }
+                    val exportHashes = if (autoHashMode) {
+                        emptyList()
+                    } else {
+                        listOf(vkHash1, vkHash2, vkHash3, vkHash4, vkHash5, vkHash6)
+                    }
                     val shareableLink = remember(
                         peerInput,
                         exportPort,
+                        exportWebPort,
                         tunnelAuthSettings.connectionPassword,
                         exportHashes,
                     ) {
@@ -739,6 +758,7 @@ internal fun SettingsTabContent(
                             port = exportPort,
                             password = tunnelAuthSettings.connectionPassword,
                             hashes = exportHashes,
+                            webPort = exportWebPort,
                         )
                     }
                     if (shareableLink != null) {
@@ -773,6 +793,14 @@ internal fun SettingsTabContent(
                     checked = configSyncEnabled,
                     onCheckedChange = { enabled ->
                         scope.launch { settingsStore.saveConfigSyncEnabled(enabled) }
+                    },
+                )
+                CsqttSettingRow(
+                    title = "Внешнее управление (Tasker / MacroDroid)",
+                    description = "Разрешить запуск и остановку туннеля через broadcast-интенты",
+                    checked = automationEnabled,
+                    onCheckedChange = { enabled ->
+                        scope.launch { settingsStore.saveAutomationEnabled(enabled) }
                     },
                 )
 
@@ -836,8 +864,32 @@ internal fun SettingsTabContent(
                             Text(if (visibleProxyPassword == null) "Показать данные SOCKS5" else "Скрыть данные SOCKS5")
                         }
                         visibleProxyPassword?.let { password ->
-                            androidx.compose.foundation.text.selection.SelectionContainer {
-                                Text("Логин: csqtt\nПароль: $password")
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text("Логин: csqtt\nПароль: $password")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                        val clip = ClipData.newPlainText("SOCKS5 password", password)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            clip.description.extras = PersistableBundle().apply {
+                                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                            }
+                                        }
+                                        clipboard?.setPrimaryClip(clip)
+                                        context.showRaisedToast("Пароль SOCKS5 скопирован", Toast.LENGTH_SHORT)
+                                    },
+                                ) {
+                                    Text("Скопировать пароль SOCKS5")
+                                }
+                                if (savedProxyHost == CsqttConstants.Proxy.BIND_ALL_INTERFACES) {
+                                    Text(
+                                        "Внимание: аутентификация SOCKS5 (RFC 1929) передаётся открытым текстом — используйте 0.0.0.0 только в доверенной LAN.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }

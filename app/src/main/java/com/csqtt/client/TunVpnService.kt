@@ -100,6 +100,9 @@ class TunVpnService : VpnService() {
                 sendTunFd(existing)
                 return
             }
+            if (forceRebuild) {
+                TunnelManager.onVpnInterfaceStopped()
+            }
 
             if (VpnService.prepare(this) != null) {
                 failVpn("разрешение Android VPN не выдано")

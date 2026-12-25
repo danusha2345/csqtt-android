@@ -43,7 +43,13 @@ class VpnWidgetProvider : AppWidgetProvider() {
 
         internal fun handleToggle(context: Context) {
             runCatching {
-                if (TunnelManager.running.value) {
+                if (
+                    isTunnelActiveOrStarting(
+                        running = TunnelManager.running.value,
+                        starting = TunnelManager.starting.value,
+                        autoPausedForWifi = TunnelManager.autoPausedForWifi.value,
+                    )
+                ) {
                     val stopIntent = Intent(context, TunnelService::class.java).apply { action = "STOP" }
                     context.startService(stopIntent)
                     updateAllWidgets(context)
@@ -121,9 +127,9 @@ class VpnWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val running = TunnelManager.running.value
+        val displayState = TunnelManager.currentDisplayState()
         for (appWidgetId in appWidgetIds) {
-            updateWidgetState(context, appWidgetManager, appWidgetId, running)
+            updateWidgetState(context, appWidgetManager, appWidgetId, displayState)
         }
     }
 
@@ -131,18 +137,31 @@ class VpnWidgetProvider : AppWidgetProvider() {
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int,
-        running: Boolean
+        displayState: TunnelDisplayState,
     ) {
         val views = RemoteViews(context.packageName, R.layout.vpn_widget)
 
-        if (running) {
-            views.setTextViewText(R.id.widget_status, "Подключено")
-            views.setTextColor(R.id.widget_status, 0xFF00E5FF.toInt()) 
-            views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_active)
-        } else {
-            views.setTextViewText(R.id.widget_status, "Отключено")
-            views.setTextColor(R.id.widget_status, 0xFF888888.toInt()) 
-            views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_inactive)
+        views.setTextViewText(R.id.widget_status, tunnelWidgetStatusText(displayState))
+        when (displayState) {
+            TunnelDisplayState.CONNECTED -> {
+                views.setTextColor(R.id.widget_status, 0xFF00E5FF.toInt())
+                views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_active)
+            }
+            TunnelDisplayState.CONNECTING,
+            TunnelDisplayState.RECONNECTING,
+            TunnelDisplayState.WAITING_FOR_NETWORK,
+            TunnelDisplayState.AUTO_PAUSED_WIFI,
+            -> {
+                views.setTextColor(R.id.widget_status, 0xFFFFB74D.toInt())
+                views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_active)
+            }
+            TunnelDisplayState.STOPPING,
+            TunnelDisplayState.COOLDOWN,
+            TunnelDisplayState.DISCONNECTED,
+            -> {
+                views.setTextColor(R.id.widget_status, 0xFF888888.toInt())
+                views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_inactive)
+            }
         }
 
         val openIntent = Intent(context, MainActivity::class.java).apply {

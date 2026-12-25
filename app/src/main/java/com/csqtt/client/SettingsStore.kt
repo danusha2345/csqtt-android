@@ -149,6 +149,7 @@ class SettingsStore(context: Context) {
         private val BATTERY_OPTIMIZATION_PROMPT_HANDLED =
             booleanPreferencesKey("battery_optimization_prompt_handled")
         private val AUTO_PAUSE_ON_WIFI = booleanPreferencesKey("auto_pause_on_wifi")
+        private val AUTOMATION_ENABLED = booleanPreferencesKey("automation_enabled")
 
         private val THEME_MODE = stringPreferencesKey("theme_mode") 
         private val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
@@ -371,6 +372,13 @@ class SettingsStore(context: Context) {
             ?.takeIf { it == CsqttConstants.Proxy.MODE_SOCKS5 }
             ?: CsqttConstants.Proxy.MODE_VPN
     }
+    suspend fun proxyModeForProfile(profile: Int): String {
+        val prefs = dataStore.data.first()
+        val safeProfile = profile.coerceIn(CsqttConstants.Profiles.MIN_INDEX, CsqttConstants.Profiles.MAX_INDEX)
+        return prefs[getProfileKey(PROXY_MODE, safeProfile)]
+            ?.takeIf { it == CsqttConstants.Proxy.MODE_SOCKS5 }
+            ?: CsqttConstants.Proxy.MODE_VPN
+    }
     val proxyPort: Flow<Int> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         (prefs[getProfileKey(PROXY_PORT, profile)] ?: CsqttConstants.Proxy.DEFAULT_SOCKS5_PORT)
@@ -460,6 +468,9 @@ class SettingsStore(context: Context) {
     }
     val autoPauseOnWifi: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[AUTO_PAUSE_ON_WIFI] ?: false
+    }
+    val automationEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[AUTOMATION_ENABLED] ?: false
     }
     suspend fun isBatteryOptimizationPromptHandled(): Boolean =
         dataStore.data.first()[BATTERY_OPTIMIZATION_PROMPT_HANDLED] ?: false
@@ -920,6 +931,12 @@ class SettingsStore(context: Context) {
     suspend fun saveAutoPauseOnWifi(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[AUTO_PAUSE_ON_WIFI] = enabled
+        }
+    }
+
+    suspend fun saveAutomationEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[AUTOMATION_ENABLED] = enabled
         }
     }
 

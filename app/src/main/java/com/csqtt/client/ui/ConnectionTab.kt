@@ -59,10 +59,12 @@ import com.csqtt.client.R
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.StoredSecretState
 import com.csqtt.client.TunnelAuthSnapshot
+import com.csqtt.client.TunnelDisplayState
 import com.csqtt.client.TunnelManager
 import com.csqtt.client.TunnelService
 import com.csqtt.client.VkHashValidationCodec
 import com.csqtt.client.resolveConnectionSource
+import com.csqtt.client.tunnelPrimaryStatusText
 import com.csqtt.client.requiresVpnPermission
 import com.csqtt.client.showRaisedToast
 import com.csqtt.client.ui.components.CsqttScreen
@@ -270,12 +272,14 @@ internal fun ConnectionTab(
                 .offset(y = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val displayState by TunnelManager.displayState.collectAsStateWithLifecycle()
             TunnelConnectionPanel(
                 tunnelRunning = tunnelRunning,
                 tunnelStarting = tunnelStarting,
                 tunnelStopping = tunnelStopping,
                 autoPausedForWifi = autoPausedForWifi,
                 cooldownActive = cooldownActive,
+                displayState = displayState,
                 configurationValid = isValid,
                 obfsMode = obfsMode,
                 hashStatus = hashStatus,
@@ -293,6 +297,7 @@ private fun TunnelConnectionPanel(
     tunnelStopping: Boolean,
     autoPausedForWifi: Boolean,
     cooldownActive: Boolean,
+    displayState: TunnelDisplayState,
     configurationValid: Boolean,
     obfsMode: String,
     hashStatus: String,
@@ -302,23 +307,19 @@ private fun TunnelConnectionPanel(
     val isStarting = tunnelStarting && !tunnelRunning && !tunnelStopping
     val canToggle = !tunnelStopping && (tunnelRunning || isStarting || autoPausedForWifi || !cooldownActive || !configurationValid)
     val activeVisual = tunnelRunning || isStarting || autoPausedForWifi || tunnelStopping
+    val statusColor = when (displayState) {
+        TunnelDisplayState.CONNECTED -> MaterialTheme.colorScheme.primary
+        TunnelDisplayState.CONNECTING,
+        TunnelDisplayState.RECONNECTING,
+        TunnelDisplayState.WAITING_FOR_NETWORK,
+        TunnelDisplayState.AUTO_PAUSED_WIFI,
+        TunnelDisplayState.STOPPING,
+        TunnelDisplayState.COOLDOWN,
+        -> MaterialTheme.colorScheme.tertiary
+        TunnelDisplayState.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val statusText = tunnelPrimaryStatusText(displayState)
     val logoScale = if (activeVisual) 1.06f else 0.96f
-    val statusColor = when {
-        autoPausedForWifi -> MaterialTheme.colorScheme.tertiary
-        tunnelStopping -> MaterialTheme.colorScheme.tertiary
-        tunnelRunning -> MaterialTheme.colorScheme.primary
-        isStarting -> MaterialTheme.colorScheme.primary
-        cooldownActive -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val statusText = when {
-        autoPausedForWifi -> "Ожидание. Автопауза при Wi-Fi"
-        tunnelStopping -> "Ожидание"
-        tunnelRunning -> "Подключено"
-        isStarting -> "Подключение"
-        cooldownActive -> "Ожидание"
-        else -> "Отключено"
-    }
 
     AppSectionCard(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
@@ -364,7 +365,7 @@ private fun TunnelConnectionPanel(
                 textAlign = TextAlign.Center,
             )
 
-            TunnelUptimeText(tunnelRunning = tunnelRunning || autoPausedForWifi || tunnelStopping)
+            TunnelUptimeText(tunnelConnected = displayState == TunnelDisplayState.CONNECTED)
 
             TunnelConnectionStatusPanel(
                 obfs = obfsDisplayName(obfsMode),
@@ -376,13 +377,13 @@ private fun TunnelConnectionPanel(
 }
 
 @Composable
-private fun TunnelUptimeText(tunnelRunning: Boolean) {
+private fun TunnelUptimeText(tunnelConnected: Boolean) {
     val uptimeSeconds by TunnelManager.uptimeSeconds.collectAsStateWithLifecycle()
     Text(
         text = formatTunnelUptime(uptimeSeconds),
         style = MaterialTheme.typography.labelLarge,
         fontWeight = FontWeight.SemiBold,
-        color = if (tunnelRunning) {
+        color = if (tunnelConnected) {
             MaterialTheme.colorScheme.primary
         } else {
             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.70f)

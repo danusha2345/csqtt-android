@@ -98,24 +98,39 @@ pub fn resolve_turn_endpoints(
             || raw_override.contains(':'))
     {
         let mut endpoints = Vec::new();
+        let mut last_incompatible: Option<&'static str> = None;
         for item in raw_override
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            endpoints.extend(resolve_single_turn_endpoint(
-                item,
-                None,
-                override_port,
-                mode,
-            )?);
+            match resolve_single_turn_endpoint(item, None, override_port, mode, true) {
+                Ok(items) => endpoints.extend(items),
+                Err(EndpointResolveError::Incompatible(reason)) => {
+                    last_incompatible = Some(reason);
+                }
+                Err(EndpointResolveError::Invalid(err)) => return Err(err),
+            }
         }
         if endpoints.is_empty() {
+            if let Some(reason) = last_incompatible {
+                bail!("no compatible TURN endpoints in override list: {reason}");
+            }
             bail!("TURN override list is empty");
         }
         return Ok(endpoints);
     }
-    resolve_single_turn_endpoint(value, override_host, override_port, mode)
+    resolve_single_turn_endpoint(value, override_host, override_port, mode, false).map_err(|err| {
+        match err {
+            EndpointResolveError::Incompatible(reason) => anyhow!(reason),
+            EndpointResolveError::Invalid(err) => err,
+        }
+    })
+}
+
+enum EndpointResolveError {
+    Incompatible(&'static str),
+    Invalid(anyhow::Error),
 }
 
 fn resolve_single_turn_endpoint(
@@ -123,34 +138,56 @@ fn resolve_single_turn_endpoint(
     override_host: Option<&str>,
     override_port: Option<&str>,
     mode: TurnTransportMode,
-) -> Result<Vec<TurnEndpoint>> {
-    let (scheme, authority, uri_transport) = parse_turn_uri(value)?;
-    let (original_host, original_port) = parse_authority(authority, scheme)?;
+    prefer_item_port: bool,
+) -> std::result::Result<Vec<TurnEndpoint>, EndpointResolveError> {
+    let (scheme, authority, uri_transport) =
+        parse_turn_uri(value).map_err(EndpointResolveError::Invalid)?;
+    let (original_host, explicit_port) =
+        parse_authority(authority, scheme).map_err(EndpointResolveError::Invalid)?;
     let host = override_host
         .filter(|value| !value.trim().is_empty())
         .map(str::trim)
         .unwrap_or(original_host);
-    let port = override_port
+    let parsed_override_port: Option<u16> = override_port
         .filter(|value| !value.trim().is_empty())
         .map(str::trim)
         .map(str::parse)
         .transpose()
-        .context("TURN port is invalid")?
-        .unwrap_or(original_port);
+        .context("TURN port is invalid")
+        .map_err(EndpointResolveError::Invalid)?;
+    let port = if prefer_item_port {
+        explicit_port
+            .or(parsed_override_port)
+            .unwrap_or_else(|| default_turn_port(scheme))
+    } else {
+        parsed_override_port
+            .or(explicit_port)
+            .unwrap_or_else(|| default_turn_port(scheme))
+    };
     if host.is_empty() {
-        bail!("TURN host is empty")
+        return Err(EndpointResolveError::Invalid(anyhow!("TURN host is empty")));
     }
     let host: Arc<str> = Arc::from(host);
 
     let transports: &[TurnWireTransport] = match mode {
         TurnTransportMode::Udp => match (scheme, uri_transport) {
-            (TurnScheme::Turns, _) => bail!("TURN TLS endpoint cannot be used in UDP mode"),
-            (_, Some(UriTransport::Tcp)) => bail!("TURN TCP endpoint cannot be used in UDP mode"),
+            (TurnScheme::Turns, _) => {
+                return Err(EndpointResolveError::Incompatible(
+                    "TURN TLS endpoint cannot be used in UDP mode",
+                ));
+            }
+            (_, Some(UriTransport::Tcp)) => {
+                return Err(EndpointResolveError::Incompatible(
+                    "TURN TCP endpoint cannot be used in UDP mode",
+                ));
+            }
             _ => &[TurnWireTransport::Udp],
         },
         TurnTransportMode::TcpTls => match (scheme, uri_transport) {
             (_, Some(UriTransport::Udp)) => {
-                bail!("TURN UDP endpoint cannot be used in TCP mode")
+                return Err(EndpointResolveError::Incompatible(
+                    "TURN UDP endpoint cannot be used in TCP mode",
+                ));
             }
             (TurnScheme::Turns, _) => &[TurnWireTransport::Tls],
             (_, Some(UriTransport::Tcp)) => &[TurnWireTransport::Tcp],
@@ -210,19 +247,29 @@ fn parse_turn_uri(value: &str) -> Result<(TurnScheme, &str, Option<UriTransport>
     Ok((scheme, authority, uri_transport))
 }
 
-fn parse_authority(value: &str, scheme: TurnScheme) -> Result<(&str, u16)> {
-    let default_port = match scheme {
+fn default_turn_port(scheme: TurnScheme) -> u16 {
+    match scheme {
         TurnScheme::Turns => 5349,
         TurnScheme::Turn | TurnScheme::Bare => 3478,
-    };
+    }
+}
+
+fn parse_authority(value: &str, scheme: TurnScheme) -> Result<(&str, Option<u16>)> {
+    let _ = scheme;
     if let Some(rest) = value.strip_prefix('[') {
         let Some((host, port)) = rest.split_once("]:") else {
             let host = rest
                 .strip_suffix(']')
                 .ok_or_else(|| anyhow!("TURN IPv6 address is malformed"))?;
-            return Ok((host, default_port));
+            if host.is_empty() {
+                bail!("TURN host is empty")
+            }
+            return Ok((host, None));
         };
-        return Ok((host, port.parse().context("TURN port is invalid")?));
+        if host.is_empty() {
+            bail!("TURN host is empty")
+        }
+        return Ok((host, Some(port.parse().context("TURN port is invalid")?)));
     }
     if value.matches(':').count() > 1 {
         bail!("TURN IPv6 address must use brackets")
@@ -231,9 +278,9 @@ fn parse_authority(value: &str, scheme: TurnScheme) -> Result<(&str, u16)> {
         if host.is_empty() {
             bail!("TURN host is empty")
         }
-        return Ok((host, port.parse().context("TURN port is invalid")?));
+        return Ok((host, Some(port.parse().context("TURN port is invalid")?)));
     }
-    Ok((value, default_port))
+    Ok((value, None))
 }
 
 #[cfg(test)]
@@ -357,5 +404,75 @@ mod tests {
         assert_eq!(ipv6.len(), 1);
         assert_eq!(ipv6[0].socket_authority(), "[2001:db8::1]:4000");
         assert_eq!(ipv6[0].transport, TurnWireTransport::Udp);
+    }
+
+    #[test]
+    fn override_list_preserves_explicit_ports_and_applies_override_port_when_absent() {
+        let endpoints = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("turn:a.example:4000, turns:b.example, [2001:db8::1]:5000, [2001:db8::2]"),
+            Some("19302"),
+            TurnTransportMode::TcpTls,
+        )
+        .unwrap();
+        assert_eq!(endpoints.len(), 4);
+        assert_eq!(endpoints[0].socket_authority(), "a.example:4000");
+        assert_eq!(endpoints[0].transport, TurnWireTransport::Tcp);
+        assert_eq!(endpoints[1].socket_authority(), "b.example:19302");
+        assert_eq!(endpoints[1].transport, TurnWireTransport::Tls);
+        assert_eq!(endpoints[2].socket_authority(), "[2001:db8::1]:5000");
+        assert_eq!(endpoints[3].socket_authority(), "[2001:db8::2]:19302");
+    }
+
+    #[test]
+    fn override_list_filters_incompatible_transports_and_keeps_syntax_errors() {
+        let udp = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("turns:tls.example:5349, turn:tcp.example:3478?transport=tcp, turn:udp.example:3479?transport=udp"),
+            None,
+            TurnTransportMode::Udp,
+        )
+        .unwrap();
+        assert_eq!(udp.len(), 1);
+        assert_eq!(udp[0].socket_authority(), "udp.example:3479");
+        assert_eq!(udp[0].transport, TurnWireTransport::Udp);
+
+        let tcp = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("turn:udp.example:3478?transport=udp, turns:tls.example:5349, turn:tcp.example:3479?transport=tcp"),
+            None,
+            TurnTransportMode::TcpTls,
+        )
+        .unwrap();
+        assert_eq!(tcp.len(), 2);
+        assert_eq!(tcp[0].socket_authority(), "tls.example:5349");
+        assert_eq!(tcp[0].transport, TurnWireTransport::Tls);
+        assert_eq!(tcp[1].socket_authority(), "tcp.example:3479");
+        assert_eq!(tcp[1].transport, TurnWireTransport::Tcp);
+
+        assert!(
+            resolve_turn_endpoints(
+                "turn:vk.example:3478",
+                Some("turn:a.example:notaport, turn:b.example:3478"),
+                None,
+                TurnTransportMode::Udp,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn override_list_fails_when_zero_compatible_endpoints_remain() {
+        let err = resolve_turn_endpoints(
+            "turn:vk.example:3478",
+            Some("turns:tls.example:5349, turn:tcp.example:3478?transport=tcp"),
+            None,
+            TurnTransportMode::Udp,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no compatible TURN endpoints"),
+            "unexpected error: {err}"
+        );
     }
 }

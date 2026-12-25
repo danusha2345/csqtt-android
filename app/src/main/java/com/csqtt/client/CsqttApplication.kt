@@ -17,7 +17,7 @@ class CsqttApplication : Application() {
 
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
             try {
-                TunnelManager.running.collect {
+                TunnelManager.displayState.collect {
                     VpnWidgetProvider.updateAllWidgets(this@CsqttApplication)
                 }
             } catch (e: Exception) {

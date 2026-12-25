@@ -536,7 +536,7 @@ fn classify_vk_hash_error(response: &Value) -> Result<Option<VkHashCheck>> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error).to_owned();
-    if guest_authorization_required(&message) {
+    if guest_authorization_required(code, &message) {
         return Ok(Some(VkHashCheck::Unavailable { message }));
     }
     if is_fatal_call_error(code, &message) {
@@ -751,7 +751,7 @@ fn check_fatal_call(response: &Value) -> Result<()> {
     };
     let code = error_code(error.get("error_code"));
     let message = vk_error_message(error);
-    if guest_authorization_required(message) {
+    if guest_authorization_required(code, message) {
         return Err(GuestAuthorizationRequired.into());
     }
     if is_fatal_call_error(code, message) {
@@ -768,9 +768,11 @@ fn is_fatal_call_code(code: i64) -> bool {
     code == 951 || code == 954 || (9000..=9999).contains(&code)
 }
 
-fn guest_authorization_required(message: &str) -> bool {
+fn guest_authorization_required(code: i64, message: &str) -> bool {
     let normalized = message.to_ascii_lowercase();
-    normalized.contains("anonymous calls are disabled") || normalized.contains("call requires auth")
+    code == 960
+        || normalized.contains("anonymous calls are disabled")
+        || normalized.contains("call requires auth")
 }
 
 fn is_fatal_call_error(code: i64, message: &str) -> bool {
@@ -792,7 +794,7 @@ fn check_ok_error(response: &Value) -> Result<()> {
     let code = error_code(response.get("error_code"));
     if code != 0 {
         let message = vk_error_message(response);
-        if guest_authorization_required(message) {
+        if guest_authorization_required(code, message) {
             return Err(GuestAuthorizationRequired.into());
         }
         if is_fatal_call_error(code, message) {
@@ -1019,6 +1021,41 @@ mod tests {
                     .is::<GuestAuthorizationRequired>()
             );
         }
+    }
+
+    #[test]
+    fn error_code_960_triggers_guest_authorization_required() {
+        let vk_response = serde_json::json!({
+            "error": {"error_code": 960, "error_msg": "Anonymous access denied"}
+        });
+        assert!(matches!(
+            classify_vk_hash_error(&vk_response).unwrap(),
+            Some(VkHashCheck::Unavailable { .. })
+        ));
+        assert!(
+            check_vk_error(&vk_response)
+                .unwrap_err()
+                .is::<GuestAuthorizationRequired>()
+        );
+
+        let vk_no_msg = serde_json::json!({
+            "error": {"error_code": 960}
+        });
+        assert!(
+            check_vk_error(&vk_no_msg)
+                .unwrap_err()
+                .is::<GuestAuthorizationRequired>()
+        );
+
+        let ok_response = serde_json::json!({
+            "error_code": 960,
+            "error_msg": "Some other message"
+        });
+        assert!(
+            check_ok_error(&ok_response)
+                .unwrap_err()
+                .is::<GuestAuthorizationRequired>()
+        );
     }
 
     #[test]

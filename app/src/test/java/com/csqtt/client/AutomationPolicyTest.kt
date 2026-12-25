@@ -43,4 +43,19 @@ class AutomationPolicyTest {
         assertNull(parseAutomationProfile(-1))
         assertNull(parseAutomationProfile(10))
     }
+
+    @Test
+    fun parsesIntAndNumericStringProfileExtrasSafely() {
+        assertEquals(AutomationProfileResult.Valid(0), parseAutomationProfileValue(0))
+        assertEquals(AutomationProfileResult.Valid(9), parseAutomationProfileValue(9))
+        assertEquals(AutomationProfileResult.Valid(2), parseAutomationProfileValue("2"))
+        assertEquals(AutomationProfileResult.Valid(5), parseAutomationProfileValue(" 5 "))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue(-1))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue(10))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue("10"))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue("abc"))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue(""))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue(null))
+        assertEquals(AutomationProfileResult.Invalid, parseAutomationProfileValue(true))
+    }
 }

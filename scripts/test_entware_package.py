@@ -85,7 +85,126 @@ class EntwarePackageTests(unittest.TestCase):
         content = (REPO / "scripts/build_openwrt.sh").read_text(encoding="utf-8")
         self.assertIn("[mips-unknown-linux-musl]=mips_24kc", content)
         self.assertIn("[mipsel-unknown-linux-musl]=mipsel_24kc", content)
-        self.assertIn("build-std=std,panic_abort", content)
+        self.assertIn('build-std=std,panic_unwind', content)
+        self.assertNotIn("build-std=std,panic_abort", content)
+        self.assertIn("rust-src", content)
+        self.assertIn("BUILD_ENTWARE", content)
+        self.assertIn("entware/package.sh", content)
+        for arch in ["x64-k3.2", "aarch64-k3.10", "armv7sf-k3.2", "mips-k3.4", "mipsel-k3.4"]:
+            self.assertIn(arch, content)
+
+    def test_init_script_json_escape_handles_control_chars_and_newlines(self) -> None:
+        init_script = ENTWARE / "files/opt/etc/init.d/S99csqtt"
+        env = os.environ.copy()
+        env["CSQTT_ENTWARE_SOURCE_ONLY"] = "1"
+        cases = [
+            "",
+            "plain",
+            'quote"and\\slash',
+            "tab\there\rcr",
+            "line1\nline2",
+            "trailing\n",
+            "double-trailing\n\n",
+            "\nleading",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / "credentials.json"
+            for sample in cases:
+                escaped_arg = sample.replace("'", "'\"'\"'")
+                cmd = f'. "{init_script}" && write_credentials_json "{creds}" \'{escaped_arg}\' "vk1" ""'
+                res = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"failed for {sample!r}: {res.stderr}")
+                parsed = json.loads(creds.read_text(encoding="utf-8"))
+                self.assertEqual(parsed["password"], sample)
+
+    def _run_init_start(self, tmp_path: Path, conf_body: str, daemon_script: str, conf_mode: int = 0o600, log_bytes: int = 0):
+        init_script = ENTWARE / "files/opt/etc/init.d/S99csqtt"
+        conf = tmp_path / "csqtt.conf"
+        conf.write_text(conf_body, encoding="utf-8")
+        conf.chmod(conf_mode)
+        bin_path = tmp_path / "csqtt-client"
+        bin_path.write_text(daemon_script, encoding="utf-8")
+        bin_path.chmod(0o755)
+        run_dir = tmp_path / "run"
+        run_dir.mkdir(exist_ok=True)
+        if log_bytes:
+            (run_dir / "csqtt.log").write_bytes(b"x" * log_bytes)
+        env = os.environ.copy()
+        env["CSQTT_ENTWARE_CONF"] = str(conf)
+        env["CSQTT_ENTWARE_BIN"] = str(bin_path)
+        env["CSQTT_ENTWARE_RUN"] = str(run_dir)
+        env["CSQTT_ENTWARE_TUN_HOOK"] = str(tmp_path / "missing-tun-hook")
+        res = subprocess.run(["sh", str(init_script), "start"], env=env, capture_output=True, text=True)
+        return res, conf, run_dir
+
+    def test_init_script_tightens_world_readable_config_and_checks_socks5_password(self) -> None:
+        base_conf = 'ENABLED=1\nMODE=socks5\nPEER="198.51.100.1:46000"\nPASSWORD="secret"\nVK_HASHES="hash1"\n'
+        long_sleep = "#!/bin/sh\nexec sleep 30\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            res, conf, run_dir = self._run_init_start(
+                tmp_path,
+                base_conf + 'SOCKS5_LISTEN="127.0.0.1:1080"\n',
+                long_sleep,
+                conf_mode=0o644,
+            )
+            try:
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o600)
+            finally:
+                pid_file = run_dir / "csqtt.pid"
+                if pid_file.exists():
+                    subprocess.run(["kill", "-9", pid_file.read_text().strip()], capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, run_dir = self._run_init_start(
+                Path(tmp),
+                base_conf + 'SOCKS5_LISTEN="0.0.0.0:1080"\nSOCKS5_PASSWORD="too-short"\n',
+                long_sleep,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("16", res.stderr)
+            self.assertFalse((run_dir / "csqtt.pid").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, run_dir = self._run_init_start(
+                Path(tmp),
+                base_conf + 'SOCKS5_LISTEN="[::]:1080"\n',
+                long_sleep,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("16", res.stderr)
+            self.assertFalse((run_dir / "csqtt.pid").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, run_dir = self._run_init_start(
+                Path(tmp),
+                base_conf + 'SOCKS5_LISTEN="0.0.0.0:1080"\nSOCKS5_PASSWORD="0123456789abcdef"\n',
+                long_sleep,
+            )
+            try:
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue((run_dir / "csqtt.pid").exists())
+            finally:
+                pid_file = run_dir / "csqtt.pid"
+                if pid_file.exists():
+                    subprocess.run(["kill", "-9", pid_file.read_text().strip()], capture_output=True)
+
+    def test_init_script_rotates_large_log_and_cleans_up_on_early_exit(self) -> None:
+        base_conf = 'ENABLED=1\nMODE=socks5\nPEER="198.51.100.1:46000"\nPASSWORD="secret"\nVK_HASHES="hash1"\nSOCKS5_LISTEN="127.0.0.1:1080"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, run_dir = self._run_init_start(
+                Path(tmp),
+                base_conf,
+                "#!/bin/sh\necho boom >&2\nexit 1\n",
+                log_bytes=524289,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((run_dir / "csqtt.pid").exists())
+            self.assertFalse((run_dir / "credentials.json").exists())
+            self.assertTrue((run_dir / "csqtt.log.1").is_file())
+            self.assertEqual((run_dir / "csqtt.log.1").stat().st_size, 524289)
+            self.assertIn("boom", (run_dir / "csqtt.log").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

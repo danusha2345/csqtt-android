@@ -113,4 +113,21 @@ class CsqttLinkTest {
         assertEquals(listOf("abcdefghijklmno+p"), parsed.hashes)
         assertEquals(46099, parsed.webPort)
     }
+
+    @Test
+    fun omitsDefaultWebPortAndEmptyHashesOnExport() {
+        val formatted = formatCsqttLink(
+            host = "203.0.113.7",
+            port = 46010,
+            password = "secret",
+            hashes = emptyList(),
+            webPort = 46002,
+        )
+        requireNotNull(formatted)
+        assertEquals("csqtt://connect?v=2&host=203.0.113.7&peer=46010&password=secret", formatted)
+        val parsed = parseCsqttLink(formatted)
+        requireNotNull(parsed)
+        assertEquals(46002, parsed.webPort)
+        assertEquals(emptyList<String>(), parsed.hashes)
+    }
 }

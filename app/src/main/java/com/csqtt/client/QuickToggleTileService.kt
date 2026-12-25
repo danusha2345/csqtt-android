@@ -32,8 +32,13 @@ class QuickToggleTileService : TileService() {
         stateJob?.cancel()
         stateJob = scope.launch {
             try {
-                TunnelManager.running.collect { running ->
-                    updateTile(running)
+                TunnelManager.displayState.collect { displayState ->
+                    val activeOrStarting = isTunnelActiveOrStarting(
+                        running = TunnelManager.running.value,
+                        starting = TunnelManager.starting.value,
+                        autoPausedForWifi = TunnelManager.autoPausedForWifi.value,
+                    )
+                    updateTile(displayState, activeOrStarting)
                 }
             } catch (e: Exception) {
                 Log.e("QuickToggleTile", "Error collecting running state", e)
@@ -49,7 +54,13 @@ class QuickToggleTileService : TileService() {
     override fun onClick() {
         super.onClick()
         runCatching {
-            if (TunnelManager.running.value) {
+            if (
+                isTunnelActiveOrStarting(
+                    running = TunnelManager.running.value,
+                    starting = TunnelManager.starting.value,
+                    autoPausedForWifi = TunnelManager.autoPausedForWifi.value,
+                )
+            ) {
                 val stopIntent = Intent(this, TunnelService::class.java).apply { action = "STOP" }
                 startService(stopIntent)
                 return
@@ -114,14 +125,14 @@ class QuickToggleTileService : TileService() {
         }.getOrNull()
     }
 
-    private fun updateTile(running: Boolean) {
+    private fun updateTile(displayState: TunnelDisplayState, activeOrStarting: Boolean) {
         runCatching {
             qsTile?.apply {
                 label = CsqttConstants.General.APP_NAME
                 icon = Icon.createWithResource(this@QuickToggleTileService, R.drawable.ic_c_logo)
-                state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                state = if (activeOrStarting) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
                 if (Build.VERSION.SDK_INT >= 29) {
-                    subtitle = if (running) "Подключено" else "Отключено"
+                    subtitle = tunnelTileSubtitleText(displayState)
                 }
                 updateTile()
             }
