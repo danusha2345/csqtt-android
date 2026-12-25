@@ -46,8 +46,8 @@ val releaseSigningProblems = mutableListOf<String>().apply {
     if (releaseKeyPassword == null) add("KEY_PASSWORD is not configured")
 }
 val releaseSigningReady = releaseSigningProblems.isEmpty()
-val releaseVersion = "2.1.18"
-val releaseVersionCode = 228
+val releaseVersion = "2.1.19"
+val releaseVersionCode = 229
 
 val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
     group = "verification"
